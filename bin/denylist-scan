@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Refuse commits that would publish a private name.
+
+DENYLIST_CONFIG is a gitleaks config. gitleaks does all the matching, over what
+every outgoing commit adds and over file names, messages, authors and tags.
+What matched is never printed, because the log may be public.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tomllib
+
+# renovate: datasource=docker depName=docker.io/zricethezav/gitleaks
+GITLEAKS_IMAGE = "docker.io/zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
+HIT = 3  # not 1, which gitleaks also exits with when it breaks
+
+
+class NoResult(Exception):
+    """The scan could not be done, which says nothing about the commits."""
+
+
+def write_verdict(path: str | None, verdict: str, detail: str = "", retryable: bool = False) -> None:
+    if not path:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"verdict": verdict, "detail": detail, "retryable": retryable}, f)
+    os.replace(tmp, path)
+
+
+def git(repo: str, *args: str) -> str:
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    r = subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false", *args], env=env, capture_output=True)
+    if r.returncode:
+        raise NoResult(f"git {args[0]} failed: {r.stderr.decode(errors='replace').strip()[-120:]}")
+    return r.stdout.decode(errors="replace")
+
+
+def gitleaks(repo: str, config: str, *args: str, text: str = "") -> list[dict]:
+    """Run gitleaks here if it is installed, or from its pinned image."""
+    env = {
+        **os.environ,
+        "GITLEAKS_CONFIG_TOML": config,
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": "*",
+    }
+    env.pop("GITLEAKS_CONFIG", None)
+    cmd = ["gitleaks"]
+    if not shutil.which("gitleaks"):
+        engine = os.environ.get("CI_ENGINE") or next((e for e in ("podman", "docker") if shutil.which(e)), None)
+        if not engine:
+            raise NoResult("needs gitleaks, podman or docker on the runner")
+        names = ("GITLEAKS_CONFIG_TOML", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0")
+        cmd = [engine, "run", "--rm", "-i", "--network=none", *(f"--env={n}" for n in names),
+               f"--volume={repo}:{repo}:ro", GITLEAKS_IMAGE]
+    r = subprocess.run(
+        [*cmd, *args, "--no-banner", "--no-color", "--redact", f"--exit-code={HIT}",
+         "--report-format=json", "--report-path=-"],
+        env=env, input=text.encode(), capture_output=True,
+    )
+    err = r.stderr.decode(errors="replace")
+    # When git fails under it, gitleaks logs an error, finds nothing and exits 0.
+    if r.returncode not in (0, HIT) or " ERR " in err or " FTL " in err:
+        raise NoResult(f"gitleaks could not scan (exit {r.returncode})")
+    found = json.loads(r.stdout or b"null")
+    if not isinstance(found, list):
+        raise NoResult("gitleaks gave no report")
+    if bool(found) != (r.returncode == HIT):
+        raise NoResult("gitleaks' report and exit code disagree")
+    return found
+
+
+def scan(repo: str, config: str, base: str, head: str) -> list[str]:
+    """Say where each match is, without saying what it is."""
+    outgoing = f"{base}..{head}" if base else head
+    commits = git(repo, "rev-list", outgoing).split()
+    if not commits:
+        return []
+
+    merges = set(git(repo, "rev-list", "--merges", outgoing).split())
+    lines: list[tuple[str, str]] = []  # (where it is, the text)
+
+    def add(where: str, text: str) -> None:
+        lines.extend((where, ln) for ln in text.splitlines())
+
+    for sha in commits:
+        add(f"the author of commit {sha[:12]}", git(repo, "show", "-s", "--format=%an <%ae>%n%cn <%ce>", sha))
+        add(f"the message of commit {sha[:12]}", git(repo, "show", "-s", "--format=%B", sha))
+        # For a merge, --cc lists only what the merge itself changed.
+        add(f"a file name in commit {sha[:12]}", git(repo, "show", "--cc", "--name-only", "--format=", sha))
+        if sha in merges:  # gitleaks skips these
+            add(f"merge commit {sha[:12]}", git(repo, "show", "--cc", "--format=", sha))
+    for tag in git(repo, "tag", "--points-at", head).split():
+        add("a tag", git(repo, "for-each-ref", "--format=%(refname:short)%0a%(contents)", f"refs/tags/{tag}"))
+
+    found = []
+    for hit in gitleaks(repo, config, "stdin", text="".join(f"{t}\n" for _, t in lines)):
+        found.append(f"{lines[hit['StartLine'] - 1][0]} [rule {hit['RuleID']}]")
+    names_hit = any(f.startswith(("a file name", "merge")) for f in found)
+    for hit in gitleaks(repo, config, "git", f"--log-opts={outgoing}", repo):
+        file = "a file" if names_hit else f"{hit['File']}:{hit['StartLine']}"
+        found.append(f"{file} in commit {hit['Commit'][:12]} [rule {hit['RuleID']}]")
+    return list(dict.fromkeys(found))
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--repo", default=os.getcwd())
+    p.add_argument("--base", default=os.environ.get("BASE_SHA", "").strip())
+    p.add_argument("--head", default=os.environ.get("HEAD_SHA", "").strip() or "HEAD")
+    p.add_argument("--verdict", default=os.environ.get("VERDICT_FILE"))
+    a = p.parse_args(argv)
+    config = os.environ.pop("DENYLIST_CONFIG", "")
+    try:
+        rules = any(r.get("regex") for r in tomllib.loads(config).get("rules", []))
+    except tomllib.TOMLDecodeError:
+        rules = False
+    if not rules:
+        print("ci: failed: DENYLIST_CONFIG is missing or has no rules", file=sys.stderr)
+        write_verdict(a.verdict, "fail", detail="DENYLIST_CONFIG is missing or has no rules")
+        return 1
+    try:
+        found = scan(os.path.abspath(a.repo), config, a.base, a.head)
+    except (NoResult, ValueError, OSError) as e:
+        why = str(e) if isinstance(e, NoResult) else f"{type(e).__name__} while scanning"
+        print(f"ci: no result: private-name check: {why}", file=sys.stderr)
+        write_verdict(a.verdict, "no_result", detail=why, retryable=True)
+        return 75
+    if not found:
+        print("ci: passed: no private names", file=sys.stderr)
+        write_verdict(a.verdict, "pass")
+        return 0
+    for f in found[:25]:
+        print(f"private name in {f}", file=sys.stderr)
+    more = f", and {len(found) - 1} more" if len(found) > 1 else ""
+    print(f"ci: failed: private name in {found[0]}{more}", file=sys.stderr)
+    write_verdict(a.verdict, "fail", detail=f"private name in {found[0]}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
