@@ -1,0 +1,49 @@
+name: betterci-check-docker
+on:
+  workflow_call:
+    inputs:
+      target:
+        type: string
+        required: false
+        default: ""
+      runner_label:
+        type: string
+        required: false
+        default: "docker-ci"
+      registry:
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+    inputs:
+      target:
+        type: string
+        required: false
+        default: ""
+jobs:
+  check:
+    runs-on: ${{ inputs.runner_label || 'docker-ci' }}
+    env:
+      CI_ENGINE: docker
+    steps:
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          command: check
+          target: ${{ inputs.target }}
+          mode: container
+          registry: ${{ inputs.registry }}
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@v1
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@v1
+        with:
+          retryable: ${{ runner.temp }}/verdict.json

@@ -1,0 +1,74 @@
+name: betterci-check-denylist
+on:
+  workflow_call:
+    inputs:
+      runner_label:
+        type: string
+        required: false
+        default: "linux-ci"
+      base_branch:
+        type: string
+        required: false
+        default: ""
+  workflow_dispatch:
+jobs:
+  check-denylist:
+    runs-on: ${{ inputs.runner_label || 'linux-ci' }}
+    steps:
+      - name: checkout-for-scan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          origin="${CI_FORGE_URL:-${GITHUB_SERVER_URL}}"
+          origin="${origin%/}"
+          repo_url="${origin}/${GITHUB_REPOSITORY}"
+          case "$repo_url" in *.git) ;; *) repo_url="${repo_url}.git" ;; esac
+          auth="Authorization: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN:-}" | base64 | tr -d '\n')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${origin}/.extraHeader"
+          export GIT_CONFIG_VALUE_0="$auth"
+          git init -q .
+          git fetch -q "$repo_url" "${GITHUB_SHA}"
+          git checkout -q FETCH_HEAD
+          zero="0000000000000000000000000000000000000000"
+          base_sha=""
+          if [ -n "${EVENT_BEFORE:-}" ] && [ "$EVENT_BEFORE" != "$zero" ]; then
+            if git fetch -q "$repo_url" "$EVENT_BEFORE" 2>/dev/null && git merge-base --is-ancestor "$EVENT_BEFORE" HEAD 2>/dev/null; then
+              base_sha="$EVENT_BEFORE"
+            fi
+          fi
+          if [ -z "$base_sha" ]; then
+            default_branch="${BASE_BRANCH:-${GITHUB_BASE_REF:-main}}"
+            if git fetch -q "$repo_url" "refs/heads/${default_branch}:refs/remotes/origin/${default_branch}" 2>/dev/null; then
+              mb="$(git merge-base "origin/${default_branch}" HEAD 2>/dev/null || true)"
+              if [ -n "$mb" ] && [ "$mb" != "$(git rev-parse HEAD)" ]; then
+                base_sha="$mb"
+              fi
+            fi
+          fi
+          # Leave BASE_SHA unset when no trustworthy base exists so denylist-scan checks all reachable commits.
+          if [ -n "$base_sha" ]; then
+            echo "BASE_SHA=$base_sha" >> "$GITHUB_ENV"
+          fi
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@v1
+        env:
+          DENYLIST_CONFIG: ${{ secrets.DENYLIST_CONFIG || vars.HOMELAB_DENYLIST }}
+          HEAD_SHA: HEAD
+        with:
+          command: denylist-scan
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@v1
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@v1
+        with:
+          retryable: ${{ runner.temp }}/verdict.json

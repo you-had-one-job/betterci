@@ -1,0 +1,163 @@
+name: betterci-release
+on:
+  workflow_call:
+    inputs:
+      targets:
+        type: string
+        required: false
+        default: '["linux"]'
+      registry:
+        type: string
+        required: false
+        default: ""
+      linux_runner:
+        type: string
+        required: false
+        default: "linux-ci"
+      macos_runner:
+        type: string
+        required: false
+        default: "macos-15"
+      windows_runner:
+        type: string
+        required: false
+        default: "windows-latest"
+      android_runner:
+        type: string
+        required: false
+        default: "linux-ci"
+  workflow_dispatch:
+    inputs:
+      targets:
+        type: string
+        required: false
+        default: '["linux"]'
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    runs-on: ${{ matrix.target == 'macos' && (inputs.macos_runner || 'macos-15') || matrix.target == 'windows' && (inputs.windows_runner || 'windows-latest') || matrix.target == 'android' && (inputs.android_runner || 'linux-ci') || inputs.linux_runner || 'linux-ci' }}
+    steps:
+      - name: build
+        uses: you-had-one-job/betterci@v1
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          command: release build
+          target: ${{ matrix.target != 'linux' && matrix.target || '' }}
+          mode: ${{ (matrix.target == 'macos' || matrix.target == 'windows') && 'native' || 'container' }}
+          registry: ${{ inputs.registry }}
+      - name: upload-dist
+        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  verify:
+    needs: build
+    runs-on: ${{ inputs.linux_runner || 'linux-ci' }}
+    steps:
+      - name: download-dist
+        uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
+        with:
+          pattern: dist-*
+          path: ${{ runner.temp }}/built
+      - name: checksum-manifest
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          mkdir -p "$CI_DIST"
+          built="$RUNNER_TEMP/built"
+          # A lone target's files arrive in built itself, without a dist-<target> folder.
+          for f in "$built"/dist-*/* "$built"/*; do
+            [ -e "$f" ] || continue
+            name="$(basename "$f")"
+            case "$f" in "$built"/dist-*/*) ;; "$built"/dist-*) [ ! -d "$f" ] || continue ;; esac
+            [ -f "$f" ] || { echo "ci: failed: $name is a folder. Release files must not be in folders"; exit 1; }
+            [ ! -e "$CI_DIST/$name" ] || { echo "ci: failed: two targets both built $name"; exit 1; }
+            mv "$f" "$CI_DIST/"
+          done
+          cd "$CI_DIST"
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+      - name: verify-release
+        uses: you-had-one-job/betterci@v1
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          command: release verify
+          mode: container
+          registry: ${{ inputs.registry }}
+      - name: upload-verified
+        uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
+        with:
+          name: verified-dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ${{ inputs.linux_runner || 'linux-ci' }}
+    steps:
+      - name: download-verified
+        uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
+        with:
+          name: verified-dist
+          path: ${{ runner.temp }}/dist
+      - name: verify-checksums-and-sign
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          cd "$CI_DIST"
+          sha256sum -c SHA256SUMS
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            GNUPGHOME="$(mktemp -d)"
+            export GNUPGHOME
+            chmod 700 "$GNUPGHOME"
+            trap 'rm -rf "$GNUPGHOME"' EXIT
+            printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE:-}" --detach-sign --armor -o SHA256SUMS.sig SHA256SUMS
+          fi
+      - name: create-forgejo-release
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          api="${CI_FORGE_URL:-${GITHUB_SERVER_URL}}/api/v1/repos/${GITHUB_REPOSITORY}/releases"
+          tag="${GITHUB_REF_NAME}"
+          rel_id="$(curl -sf -H "Authorization: token ${GITHUB_TOKEN}" "${api}/tags/${tag}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])' 2>/dev/null || true)"
+          if [ -z "$rel_id" ]; then
+            rel_id="$(curl -sf -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json,os; print(json.dumps({"tag_name": os.environ["GITHUB_REF_NAME"], "name": os.environ["GITHUB_REF_NAME"]}))')" \
+              "$api" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+          fi
+          existing="$(curl -sf -H "Authorization: token ${GITHUB_TOKEN}" "${api}/${rel_id}/assets" || printf '[]')"
+          for f in "$CI_DIST"/*; do
+            [ -f "$f" ] || continue
+            bn="$(basename "$f")"
+            old_id="$(printf '%s' "$existing" | python3 -c 'import json,sys; name=sys.argv[1]; print(next((str(a["id"]) for a in json.load(sys.stdin) if a.get("name")==name), ""))' "$bn")"
+            if [ -n "$old_id" ]; then
+              curl -sf -X DELETE -H "Authorization: token ${GITHUB_TOKEN}" "${api}/${rel_id}/assets/${old_id}" >/dev/null
+            fi
+            curl -sf -X POST -H "Authorization: token ${GITHUB_TOKEN}" -F "attachment=@${f}" "${api}/${rel_id}/assets?name=${bn}" >/dev/null
+          done
+      - name: publish-hook
+        uses: you-had-one-job/betterci@v1
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        with:
+          command: release publish
+          mode: container
+          registry: ${{ inputs.registry }}

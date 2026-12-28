@@ -43,3 +43,20 @@ If `ci.toml` is absent and `ci/check` exists, `ci` runs `ci/check` with default 
 Linux defaults to `CI_MODE=container` (fail-closed: a missing Containerfile or unallowlisted mount exits `1`). macOS and Windows default to `CI_MODE=native`. Tool images are bounded per repo via `CI_MAX_IMAGES` (default `4`).
 
 Exit codes: `0` pass, `1` fail/OOM/missing Containerfile, `124` timeout, `75` no result.
+
+## Releasing on GitHub
+
+A project that releases on GitHub must grant the shared workflow its permissions, or GitHub refuses to start it:
+
+```yaml
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: write
+  packages: write
+jobs:
+  release:
+    uses: you-had-one-job/betterci/.github/workflows/betterci-release.yml@v1
+    secrets: inherit
+```

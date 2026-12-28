@@ -1,0 +1,134 @@
+name: betterci-release
+on:
+  workflow_call:
+    inputs:
+      targets:
+        type: string
+        required: false
+        default: '["linux"]'
+      registry:
+        type: string
+        required: false
+        default: ""
+    secrets:
+      GPG_PRIVATE_KEY:
+        required: false
+      GPG_PASSPHRASE:
+        required: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    runs-on: ${{ matrix.target == 'macos' && 'macos-15' || matrix.target == 'windows' && 'windows-2025' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: you-had-one-job/betterci@v1
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+        with:
+          command: release build
+          target: ${{ matrix.target != 'linux' && matrix.target || '' }}
+          mode: ${{ (matrix.target == 'macos' || matrix.target == 'windows') && 'native' || 'container' }}
+          registry: ${{ inputs.registry }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: ${{ runner.temp }}/built
+      - name: checksum-manifest
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          mkdir -p "$CI_DIST"
+          built="$RUNNER_TEMP/built"
+          # A lone target's files arrive in built itself, without a dist-<target> folder.
+          for f in "$built"/dist-*/* "$built"/*; do
+            [ -e "$f" ] || continue
+            name="$(basename "$f")"
+            case "$f" in "$built"/dist-*/*) ;; "$built"/dist-*) [ ! -d "$f" ] || continue ;; esac
+            [ -f "$f" ] || { echo "ci: failed: $name is a folder. Release files must not be in folders"; exit 1; }
+            [ ! -e "$CI_DIST/$name" ] || { echo "ci: failed: two targets both built $name"; exit 1; }
+            mv "$f" "$CI_DIST/"
+          done
+          cd "$CI_DIST"
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+      - uses: you-had-one-job/betterci@v1
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+        with:
+          command: release verify
+          mode: container
+          registry: ${{ inputs.registry }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-dist
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-dist
+          path: ${{ runner.temp }}/dist
+      - name: verify-checksums-and-sign
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          cd "$CI_DIST"
+          sha256sum -c SHA256SUMS
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            GNUPGHOME="$(mktemp -d)"
+            export GNUPGHOME
+            chmod 700 "$GNUPGHOME"
+            trap 'rm -rf "$GNUPGHOME"' EXIT
+            printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            gpg --batch --yes --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE:-}" --detach-sign --armor -o SHA256SUMS.sig SHA256SUMS
+          fi
+      - name: create-github-release
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$CI_DIST"/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$CI_DIST"/* --title "$GITHUB_REF_NAME" --generate-notes
+          fi
+      - uses: you-had-one-job/betterci@v1
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          command: release publish
+          mode: container
+          registry: ${{ inputs.registry }}
