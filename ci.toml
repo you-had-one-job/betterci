@@ -1,0 +1,15 @@
+image = "ci/Containerfile"
+timeout = 600
+cpus = "2"
+memory = "4g"
+
+[hooks]
+check = "python3 -m unittest discover -s tests -p 'test_*.py'"
+
+# The lander and the private-name check only run on Linux.
+[targets.macos]
+check = "python3 -m unittest discover -s tests -p test_ci.py"
+
+[release]
+build = "sh -c 'mkdir -p \"$CI_DIST\" && cp bin/ci bin/denylist-scan bin/lander \"$CI_DIST/\"'"
+verify = "sh -c '(cd \"$CI_DIST\" && sha256sum -c SHA256SUMS)'"

@@ -1,0 +1,1183 @@
+#!/usr/bin/env python3
+"""ci [check] [target] | ci deploy [target] | ci pr <n> [target] | ci release build|verify|publish [target] | ci init [--public]
+
+Exit codes:
+  0   - passed (or --assert-pass/--retryable true)
+  1   - failed (check nonzero, OOM, missing/broken Containerfile, unallowlisted mount)
+  124 - time limit exceeded
+  75  - no result (cut off, killed externally, registry/network failure)
+"""
+from __future__ import annotations
+
+import base64
+import glob
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import xml.etree.ElementTree as ET
+
+IS_WINDOWS = os.name == "nt"
+if IS_WINDOWS:
+    import msvcrt
+else:
+    import fcntl
+
+env = os.environ.get
+TRANSIENT_BUILD_RE = re.compile(
+    r"initializing source|pinging container registry|connection refused|429 Too Many|"
+    r"i/o timeout|TLS handshake|Temporary failure resolving|context deadline exceeded|"
+    r"manifest unknown|no route to host|unexpected EOF",
+    re.IGNORECASE,
+)
+BUILD_LIMIT_S = 1800
+AUTH_ERR_RE = re.compile(r"\b(401|403|unauthorized|forbidden|denied)\b", re.IGNORECASE)
+MISSING_IMG_RE = re.compile(r"manifest unknown|not found|name unknown", re.IGNORECASE)
+SCRUB_ENV_KEYS = (
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "REGISTRY_USER",
+    "REGISTRY_TOKEN",
+    "DEPLOY_TOKEN",
+    "CI_FORGE_TOKEN",
+    "DENYLIST_CONFIG",
+    "GPG_PRIVATE_KEY",
+    "GPG_PASSPHRASE",
+)
+
+# Container stdin is a pipe held only by ci; if ci dies, EOF triggers self-kill.
+INSIDE = 'exec 3<&0 </dev/null; (cat <&3 >/dev/null; kill -9 $$) & "$@" 3<&-; echo $? >/ci/result'
+
+DEFAULT_CI_TOML = """image = "ci/Containerfile"
+timeout = 1200
+cpus = "2"
+memory = "4g"
+
+[hooks]
+check = "ci/check"
+"""
+
+DEFAULT_CONTAINERFILE = """FROM docker.io/library/debian:12.15-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
+"""
+
+DEFAULT_FORGEJO_CHECK = """name: check
+on:
+  workflow_dispatch:
+jobs:
+  linux:
+    uses: you-had-one-job/betterci/.forgejo/workflows/betterci-check-linux.yml@v1
+    with:
+      registry: ${{ vars.CI_REGISTRY }}
+"""
+
+DEFAULT_GITHUB_CHECK = """name: check
+on:
+  pull_request:
+jobs:
+  linux:
+    uses: you-had-one-job/betterci/.github/workflows/betterci-check-linux.yml@v1
+"""
+
+
+def say(msg: str) -> None:
+    print(f"ci: {msg}", file=sys.stderr, flush=True)
+
+
+def write_verdict(
+    path: str | None,
+    verdict: str,
+    rc: int | None = None,
+    detail: str = "",
+    kind: str = "",
+    retryable: bool = False,
+) -> None:
+    if not path:
+        return
+    attempt = int(env("CI_ATTEMPT") or env("GITHUB_RUN_ATTEMPT") or "1")
+    payload = {
+        "verdict": verdict,
+        "rc": rc,
+        "detail": detail,
+        "kind": kind or verdict,
+        "attempt": attempt,
+        "retryable": retryable,
+    }
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+    os.replace(tmp, path)
+
+
+def read_verdict(path: str) -> dict:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def cmd_assert_pass(path: str) -> int:
+    try:
+        v = read_verdict(path)
+    except (OSError, ValueError) as e:
+        say(f"failed: verdict unreadable: {e}")
+        return 1
+    if v.get("verdict") == "pass":
+        return 0
+    say(f"failed: verdict={v.get('verdict')} ({v.get('detail', '')})")
+    return 1
+
+
+def cmd_retryable(path: str) -> int:
+    try:
+        v = read_verdict(path)
+    except (OSError, ValueError):
+        return 0
+    if v.get("verdict") == "pass":
+        return 1
+    return 0 if v.get("retryable") else 1
+
+
+def out(*args: str, **kw) -> str:
+    return subprocess.run(args, stdout=subprocess.PIPE, text=True, check=True, **kw).stdout.strip()
+
+
+def lock(path: str, *, shared: bool = False, nonblocking: bool = False) -> int | None:
+    f = os.open(path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if IS_WINDOWS:
+            os.lseek(f, 0, os.SEEK_SET)
+            mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+            msvcrt.locking(f, mode, 1)
+        else:
+            how = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            if nonblocking:
+                how |= fcntl.LOCK_NB
+            fcntl.flock(f, how)
+        return f
+    except (BlockingIOError, OSError):
+        os.close(f)
+        return None
+
+
+def unlock(f: int | None) -> None:
+    if f is None:
+        return
+    try:
+        if IS_WINDOWS:
+            os.lseek(f, 0, os.SEEK_SET)
+            msvcrt.locking(f, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    try:
+        os.close(f)
+    except OSError:
+        pass
+
+
+def detect_engine() -> str | None:
+    if forced := env("CI_ENGINE"):
+        return forced
+    for candidate in ("podman", "docker"):
+        if shutil.which(candidate):
+            return candidate
+    return None
+
+
+def default_mode() -> str:
+    if forced := env("CI_MODE"):
+        return forced.strip().lower()
+    if platform.system() in ("Darwin", "Windows"):
+        return "native"
+    return "container"
+
+
+def engine_cmd(engine: str, *args: str, **kw):
+    return subprocess.run([engine, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kw)
+
+
+def parse_cmd(spec: str | list[str]) -> list[str]:
+    if isinstance(spec, list):
+        return [str(x) for x in spec]
+    parts = shlex.split(spec, posix=not IS_WINDOWS)
+    if IS_WINDOWS:
+        parts = [
+            p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ("'", '"') else p
+            for p in parts
+        ]
+    return parts
+
+
+def parse_allowlisted_mounts() -> dict[str, str]:
+    raw = (env("CI_DATA_MOUNTS") or "").strip()
+    mounts: dict[str, str] = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry or "=" not in entry:
+            continue
+        name, host_path = entry.split("=", 1)
+        host_path = host_path.strip()
+        if host_path.endswith(":ro"):
+            host_path = host_path[:-3]
+        if name.strip() and host_path:
+            mounts[name.strip()] = host_path
+    return mounts
+
+
+def resolve_mounts(requested: list[str]) -> tuple[list[tuple[str, str]], str]:
+    if not requested:
+        return [], ""
+    allowed = parse_allowlisted_mounts()
+    resolved: list[tuple[str, str]] = []
+    for name in requested:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            return [], f"invalid mount name {name!r}"
+        host_path = allowed.get(name)
+        if not host_path:
+            return [], f"mount {name!r} is not allowlisted on this runner"
+        if not os.path.exists(host_path):
+            return [], f"mount {name!r} path is missing on this runner"
+        resolved.append((name, host_path))
+    return resolved, ""
+
+
+def load_config(src: str, target: str | None = None) -> dict:
+    cfg_path = os.path.join(src, "ci.toml")
+    raw: dict = {}
+    if os.path.isfile(cfg_path):
+        with open(cfg_path, "rb") as f:
+            raw = tomllib.load(f)
+
+    hooks = dict(raw.get("hooks") or {})
+    release = dict(raw.get("release") or {})
+    cfg = {
+        "image": raw.get("image", "ci/Containerfile"),
+        "inputs": list(raw.get("inputs") or []),
+        "timeout": int(env("CI_LIMIT") or raw.get("timeout", 1200)),
+        "cpus": str(env("CI_CPUS") or raw.get("cpus", "2")),
+        "memory": str(env("CI_MEMORY") or raw.get("memory", "4g")),
+        "capabilities": list(raw.get("capabilities") or []),
+        "sandbox": str(raw.get("sandbox") or ""),
+        "mounts": list(raw.get("mounts") or []),
+        "fetch": hooks.get("fetch", ""),
+        "check": hooks.get("check", "ci/check" if os.path.exists(os.path.join(src, "ci/check")) else ""),
+        "deploy": hooks.get("deploy", ""),
+        "network": "none",
+        "release": release,
+    }
+    if target:
+        targets = raw.get("targets") or {}
+        if target not in targets:
+            if target == "linux":
+                return cfg
+            raise ValueError(f"unknown target {target!r} in ci.toml")
+        ov = targets[target]
+        for k in (
+            "image",
+            "inputs",
+            "timeout",
+            "cpus",
+            "memory",
+            "capabilities",
+            "sandbox",
+            "mounts",
+            "fetch",
+            "check",
+            "deploy",
+            "network",
+        ):
+            if k in ov:
+                cfg[k] = ov[k]
+    return cfg
+
+
+def image_key(src: str, image_rel: str, inputs: list[str]) -> tuple[bytes, str, bool]:
+    """Hash Containerfile, sibling context files next to it, and explicit inputs."""
+    recipe_path = os.path.join(src, image_rel)
+    with open(recipe_path, "rb") as f:
+        recipe = f.read()
+    h = hashlib.sha256()
+    h.update(recipe)
+
+    recipe_dir = os.path.dirname(os.path.abspath(recipe_path))
+    src_abs = os.path.abspath(src)
+    extra_files: set[str] = set()
+    if recipe_dir != src_abs and os.path.isdir(recipe_dir):
+        for cur, dirs, files in os.walk(recipe_dir):
+            dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
+            for fn in sorted(files):
+                full = os.path.join(cur, fn)
+                if os.path.abspath(full) == os.path.abspath(recipe_path):
+                    continue
+                extra_files.add(os.path.relpath(full, src_abs))
+    for rel in inputs:
+        extra_files.add(rel)
+
+    for rel in sorted(extra_files):
+        p = os.path.join(src_abs, rel)
+        h.update(b"\0" + rel.encode("utf-8") + b"\0")
+        if os.path.isfile(p):
+            with open(p, "rb") as f:
+                h.update(f.read())
+    return recipe, h.hexdigest()[:16], bool(extra_files)
+
+
+def record_image_use(engine: str, root: str, repo_key: str, tag: str, ref: str, *, prune: bool) -> None:
+    used_dir = os.path.join(root, "used", repo_key)
+    os.makedirs(used_dir, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", tag)
+    p = os.path.join(used_dir, safe)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(ref + "\n")
+    os.utime(p, None)
+
+    if not prune:
+        return
+    max_images = int(env("CI_MAX_IMAGES", "4"))
+    if max_images <= 0:
+        return
+    entries = []
+    for fn in os.listdir(used_dir):
+        fp = os.path.join(used_dir, fn)
+        if os.path.isfile(fp):
+            try:
+                entries.append((os.path.getmtime(fp), fn, fp))
+            except OSError:
+                pass
+    entries.sort(reverse=True)
+    for _, fn, fp in entries[max_images:]:
+        if fn == safe:
+            continue
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                old_ref = f.read().strip()
+            # No -f: it would kill a running check that still uses the image.
+            if not old_ref or engine_cmd(engine, "rmi", old_ref).returncode == 0:
+                os.remove(fp)
+        except OSError:
+            pass
+
+
+def get_image(engine: str, ref: str, registry: str | None) -> tuple[str, str]:
+    """Return (image_id, err_kind) where err_kind is '', 'missing', 'auth', or 'net'."""
+    if not registry:
+        r = engine_cmd(engine, "image", "inspect", "-f", "{{.Id}}", ref)
+        return (r.stdout.strip(), "") if r.returncode == 0 and r.stdout.strip() else ("", "missing")
+
+    if engine == "podman":
+        r = engine_cmd(engine, "pull", "-q", "--policy", "newer", ref)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip(), ""
+        if MISSING_IMG_RE.search(r.stderr):
+            return "", "missing"
+        if AUTH_ERR_RE.search(r.stderr):
+            return "", "auth"
+        return "", "net:" + r.stderr.strip()[-300:]
+
+    r = engine_cmd(engine, "image", "inspect", "-f", "{{.Id}}", ref)
+    if r.returncode == 0 and r.stdout.strip():
+        return r.stdout.strip(), ""
+    pr = engine_cmd(engine, "pull", "-q", ref)
+    if pr.returncode != 0:
+        if MISSING_IMG_RE.search(pr.stderr):
+            return "", "missing"
+        if AUTH_ERR_RE.search(pr.stderr):
+            return "", "auth"
+        return "", "net:" + pr.stderr.strip()[-300:]
+    r = engine_cmd(engine, "image", "inspect", "-f", "{{.Id}}", ref)
+    return (r.stdout.strip(), "") if r.returncode == 0 and r.stdout.strip() else ("", "missing")
+
+
+def ensure_tools(engine: str, root: str, repo_key: str, src: str, cfg: dict) -> tuple[str, str | None, str]:
+    """Return (image_id, err_kind, detail). err_kind in (None, 'fail', 'no_result')."""
+    registry = env("CI_REGISTRY")
+    recipe_path = os.path.join(src, cfg["image"])
+    if not os.path.isfile(recipe_path):
+        return "", "fail", f"missing {cfg['image']}"
+
+    recipe, digest, has_context = image_key(src, cfg["image"], cfg["inputs"])
+    tag = f"{digest}-{platform.machine()}"
+    ref = f"{registry or 'localhost'}/tools:{tag}"
+    record_image_use(engine, root, repo_key, tag, ref, prune=bool(registry))
+
+    image, err = get_image(engine, ref, registry)
+    if image:
+        return image, None, ""
+    if err.startswith("net:"):
+        return "", "no_result", f"could not download tools: {err[4:]}"
+    if err == "auth":
+        say("registry denied pull (401/403); falling back to local build")
+
+    os.makedirs(root, exist_ok=True)
+    lk = lock(os.path.join(root, f"tools-{tag}"))
+    try:
+        image, err = get_image(engine, ref, None if err == "auth" else registry)
+        if image:
+            return image, None, ""
+        say(f"building tools from {cfg['image']}")
+        with tempfile.NamedTemporaryFile("r", dir=root) as iid:
+            build_args = [engine, "build", "-q", "--iidfile", iid.name]
+            if engine == "podman":
+                build_args += [
+                    "--memory", cfg["memory"],
+                    "--cpu-period", "100000",
+                    "--cpu-quota", str(int(float(cfg["cpus"]) * 100000)),
+                ]
+            if has_context:
+                build_args += ["-f", recipe_path, src]
+            else:
+                build_args.append("-")
+            try:
+                p = subprocess.run(build_args, input=b"" if has_context else recipe, capture_output=True, timeout=BUILD_LIMIT_S)
+            except subprocess.TimeoutExpired:
+                return "", "no_result", f"{cfg['image']} took over {BUILD_LIMIT_S // 60} minutes to build"
+            if p.stderr:
+                sys.stderr.buffer.write(p.stderr)
+                sys.stderr.buffer.flush()
+            if p.returncode != 0:
+                err_txt = p.stderr.decode(errors="replace")
+                if TRANSIENT_BUILD_RE.search(err_txt):
+                    return "", "no_result", f"transient build error for {cfg['image']}"
+                return "", "fail", f"{cfg['image']} failed to build"
+            # Docker replaces this file, so the open handle would read it empty.
+            with open(iid.name, encoding="utf-8") as f:
+                built = f.read().strip()
+
+        if engine_cmd(engine, "tag", built, ref).returncode != 0:
+            return "", "no_result", "could not tag built tools image"
+        if registry and err != "auth" and env("CI_PUSH_TOOLS", "").lower() in ("1", "true", "yes"):
+            pr = engine_cmd(engine, "push", "-q", ref)
+            if pr.returncode != 0:
+                if AUTH_ERR_RE.search(pr.stderr):
+                    say("registry denied push (401/403); keeping local image")
+                else:
+                    return "", "no_result", f"could not upload tools: {pr.stderr.strip()[-300:]}"
+        record_image_use(engine, root, repo_key, tag, ref, prune=True)
+        final_id, _ = get_image(engine, ref, None)
+        resolved = final_id or built
+        return (resolved, None, "") if resolved else ("", "no_result", "built tools image vanished")
+    finally:
+        unlock(lk)
+
+
+def run_container(
+    engine: str,
+    image: str,
+    box: str,
+    cache: str,
+    cfg: dict,
+    limit: float,
+    cmd: list[str],
+    *,
+    network: str | None = None,
+    mounts: list[tuple[str, str]] = (),
+    dist_dir: str | None = None,
+    keep_publish_env: bool = False,
+) -> tuple[str, int | None]:
+    result_file = os.path.join(box, "result")
+    if os.path.exists(result_file):
+        os.remove(result_file)
+    name = env("CI_NAME", "ci")
+    cname = f"{name}-{os.path.basename(box)}"
+    opts: list[str] = []
+    if engine == "podman":
+        opts += ["--http-proxy=false"]
+    if network:
+        opts += ["--network", network]
+    if cfg.get("sandbox") == "bwrap":
+        opts += ["--userns=keep-id", "--security-opt", "unmask=ALL"]
+    for cap in cfg.get("capabilities") or []:
+        if cap == "kvm":
+            opts += ["--device", "/dev/kvm"]
+        else:
+            opts += ["--cap-add", cap]
+    for mname, host_path in mounts:
+        opts += ["-v", f"{host_path}:/ci/mounts/{mname}:ro"]
+    if dist_dir:
+        os.makedirs(dist_dir, exist_ok=True)
+        opts += ["-v", f"{dist_dir}:/ci/dist", "-e", "CI_DIST=/ci/dist"]
+    child_env = dict(os.environ)
+    if keep_publish_env:
+        for k in ("GITHUB_TOKEN", "REGISTRY_USER", "REGISTRY_TOKEN", "DEPLOY_TOKEN", "DEPLOY_ENV", "GITHUB_REF_NAME", "GITHUB_SHA"):
+            if v := env(k):
+                # Pass by variable name so secret values never appear in process argv.
+                opts += ["-e", k]
+                child_env[k] = v
+    extra = env("CI_RUN_ARGS", "").split()
+
+    argv = [
+        engine, "run", "-i", "--init", "--name", cname, "--hostname", "ci",
+        "--cpus", cfg["cpus"], "--memory", cfg["memory"],
+        "-e", "HOME=/ci/home", "-e", "XDG_CACHE_HOME=/cache",
+        "-e", "CI_WORK=/ci/work", "-e", "CI_REPORTS=/ci/reports",
+        "-e", "CI_MOUNTS=/ci/mounts",
+        "-v", f"{box}:/ci", "-v", f"{cache}:/cache", "-w", "/ci/src",
+        *opts, *extra, image, "sh", "-c", INSIDE, "sh", *cmd,
+    ]
+    # close_fds=True (default) prevents container runtime/conmon from inheriting lock FDs.
+    p = subprocess.Popen(argv, stdin=subprocess.PIPE, env=child_env)
+    timed_out = False
+    try:
+        p.wait(max(limit, 1.0))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except OSError:
+            pass
+        try:
+            p.wait(20)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(5)
+
+    rc = None
+    try:
+        with open(result_file, encoding="utf-8") as f:
+            rc = int(f.read().strip())
+    except (OSError, ValueError):
+        rc = None
+
+    oom = False
+    if rc is None and not timed_out:
+        insp = engine_cmd(engine, "inspect", "-f", "{{.State.OOMKilled}}", cname)
+        oom = insp.returncode == 0 and insp.stdout.strip().lower() == "true"
+
+    engine_cmd(engine, "rm", "-f", cname)
+
+    if timed_out:
+        return "timeout", None
+    if rc is not None:
+        return "done", rc
+    if oom:
+        return "oom", None
+    return "cut", None
+
+
+def run_native(
+    box: str,
+    cache: str,
+    limit: float,
+    cmd: list[str],
+    *,
+    mounts: list[tuple[str, str]] = (),
+    dist_dir: str | None = None,
+    keep_publish_env: bool = False,
+) -> tuple[str, int | None]:
+    env_run = dict(os.environ)
+    if not keep_publish_env:
+        for k in SCRUB_ENV_KEYS:
+            env_run.pop(k, None)
+    env_run.update({
+        "HOME": os.path.join(box, "home"),
+        "XDG_CACHE_HOME": cache,
+        "CI_WORK": os.path.join(box, "work"),
+        "CI_REPORTS": os.path.join(box, "reports"),
+    })
+    if dist_dir:
+        os.makedirs(dist_dir, exist_ok=True)
+        env_run["CI_DIST"] = dist_dir
+    if mounts:
+        raise ValueError("named mounts are not supported in native mode (no read-only enforcement)")
+
+    popen_kw: dict = {"cwd": os.path.join(box, "src"), "env": env_run}
+    if IS_WINDOWS:
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kw["start_new_session"] = True
+
+    p = subprocess.Popen(cmd, **popen_kw)
+    timed_out = False
+    rc = None
+    try:
+        rc = p.wait(max(limit, 1.0))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+    finally:
+        if IS_WINDOWS:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(p.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        else:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
+
+    if timed_out:
+        return "timeout", None
+    if rc is not None and rc >= 0:
+        return "done", rc
+    return "cut", None
+
+
+def write_junit_summary(reports_dir: str, summary_path: str | None) -> None:
+    if not summary_path or not os.path.isdir(reports_dir):
+        return
+    files = sorted(glob.glob(os.path.join(reports_dir, "*.xml")))
+    if not files:
+        return
+    total = failures = errors = skipped = 0
+    failed_names: list[str] = []
+    timings: list[tuple[float, str]] = []
+    for path in files:
+        try:
+            root = ET.parse(path).getroot()
+        except ET.ParseError:
+            continue
+        for tc in root.iter("testcase"):
+            total += 1
+            cls = tc.attrib.get("classname", "")
+            name = tc.attrib.get("name", "")
+            label = f"{cls}.{name}" if cls else name
+            try:
+                t = float(tc.attrib.get("time", "0") or "0")
+            except ValueError:
+                t = 0.0
+            timings.append((t, label))
+            if tc.find("failure") is not None:
+                failures += 1
+                failed_names.append(label)
+            elif tc.find("error") is not None:
+                errors += 1
+                failed_names.append(label)
+            elif tc.find("skipped") is not None:
+                skipped += 1
+    if total == 0:
+        return
+    lines = [
+        "### Test Summary",
+        f"- Total: {total} | Passed: {total - failures - errors - skipped} | Failed: {failures} | Errors: {errors} | Skipped: {skipped}",
+    ]
+    if failed_names:
+        lines.append("- Failing tests:")
+        for name in failed_names[:20]:
+            lines.append(f"  - `{name}`")
+    slow = sorted(timings, reverse=True)[:5]
+    if slow:
+        lines.append("- Slowest tests:")
+        for t, name in slow:
+            lines.append(f"  - `{name}` ({t:.2f}s)")
+    with open(summary_path, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def dir_size_kb(path: str) -> int:
+    total = 0
+    for cur, _, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(cur, fn))
+            except OSError:
+                pass
+    return total // 1024
+
+
+def tidy(engine: str | None, home: str, cache: str, locks: list[int], full_kb: int) -> None:
+    name = env("CI_NAME", "ci")
+    if dir_size_kb(cache) > full_kb:
+        with open(cache + ".full", "w", encoding="utf-8"):
+            pass
+
+    for f in locks:
+        unlock(f)
+
+    choosing = lock(os.path.join(home, "choose"))
+    try:
+        dirs = [d for d in os.listdir(home) if os.path.isdir(os.path.join(home, d))]
+        dead_runs = []
+        for d in dirs:
+            p = os.path.join(home, d)
+            if d.startswith("run-") and (f := lock(p, nonblocking=True)) is not None:
+                dead_runs.append((p, f))
+    finally:
+        unlock(choosing)
+
+    for d, f in dead_runs:
+        if engine:
+            engine_cmd(engine, "rm", "-f", f"{name}-{os.path.basename(d)}")
+        shutil.rmtree(d, ignore_errors=True)
+        unlock(f)
+        if os.path.exists(d + ".lock"):
+            try:
+                os.remove(d + ".lock")
+            except OSError:
+                pass
+
+    choosing = lock(os.path.join(home, "choose"))
+    try:
+        dirs = [d for d in os.listdir(home) if os.path.isdir(os.path.join(home, d))]
+        newest = max((d for d in dirs if d.startswith("cache-")), default="")
+        dead_caches = []
+        for d in dirs:
+            if not d.startswith("cache-"):
+                continue
+            p = os.path.join(home, d)
+            if (d != newest or os.path.exists(p + ".full")) and (
+                f := lock(p, nonblocking=True)
+            ) is not None:
+                dead_caches.append((p, f))
+    finally:
+        unlock(choosing)
+
+    for d, f in dead_caches:
+        shutil.rmtree(d, ignore_errors=True)
+        unlock(f)
+        for ext in (".full", ".lock"):
+            if os.path.exists(d + ext):
+                try:
+                    os.remove(d + ext)
+                except OSError:
+                    pass
+
+
+def forge_repo_url() -> str:
+    base = (env("CI_FORGE_URL") or env("GITHUB_SERVER_URL") or "").rstrip("/")
+    repo = env("GITHUB_REPOSITORY") or ""
+    url = f"{base}/{repo}"
+    if not url.endswith(".git"):
+        url += ".git"
+    return url
+
+
+def _auto_submodules_and_lfs(src: str, git_env: dict[str, str]) -> tuple[bool, str]:
+    if os.path.isfile(os.path.join(src, ".gitmodules")):
+        r = subprocess.run(
+            ["git", "-C", src, "submodule", "update", "--init", "--recursive", "--quiet"],
+            env=git_env,
+        )
+        if r.returncode != 0:
+            return False, "could not initialize git submodules"
+    attrs = os.path.join(src, ".gitattributes")
+    if os.path.isfile(attrs):
+        with open(attrs, "r", encoding="utf-8", errors="ignore") as f:
+            uses_lfs = "filter=lfs" in f.read()
+        if uses_lfs and shutil.which("git-lfs"):
+            r = subprocess.run(["git", "-C", src, "lfs", "pull"], env=git_env)
+            if r.returncode != 0:
+                return False, "could not fetch git-lfs objects"
+    return True, ""
+
+
+def _origin_prefix(url: str) -> str:
+    m = re.match(r"^(https?://[^/]+)", url)
+    return (m.group(1) + "/") if m else url
+
+
+def prepare_src(
+    root: str,
+    repo_key: str,
+    box: str,
+    direct_ci_fetch: bool,
+    pr_num: str | None = None,
+) -> tuple[bool, str]:
+    src = os.path.join(box, "src")
+    if direct_ci_fetch:
+        token = env("GITHUB_TOKEN", "")
+        ref = f"refs/heads/lander/{pr_num}" if pr_num else env("GITHUB_SHA", "HEAD")
+        repo_url = forge_repo_url()
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+        }
+        if token:
+            auth = "Authorization: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            # Scope auth strictly to the forge origin so external submodules never receive GITHUB_TOKEN.
+            git_env.update({
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"http.{_origin_prefix(repo_url)}.extraHeader",
+                "GIT_CONFIG_VALUE_0": auth,
+            })
+
+        git_cache_root = os.path.join(root, "git")
+        os.makedirs(git_cache_root, exist_ok=True)
+        mirror = os.path.join(git_cache_root, f"{repo_key}.git")
+
+        mlk = lock(mirror)
+        try:
+            if not os.path.isdir(mirror):
+                subprocess.run(["git", "init", "-q", "--bare", mirror], env=git_env, check=True)
+            fr = subprocess.run(["git", "-C", mirror, "fetch", "-q", repo_url, ref], env=git_env)
+            if fr.returncode != 0:
+                return False, f"could not fetch {ref} from {repo_url}"
+            sha = out("git", "-C", mirror, "rev-parse", "FETCH_HEAD", env=git_env)
+            # --local hardlinks objects without external alternates so git works inside containers.
+            cr = subprocess.run(
+                ["git", "clone", "-q", "--no-checkout", "--local", mirror, src],
+                env=git_env,
+                stderr=subprocess.DEVNULL,
+            )
+            if cr.returncode != 0:
+                return False, "could not clone local object cache"
+        finally:
+            unlock(mlk)
+
+        if subprocess.run(["git", "-C", src, "checkout", "-q", sha], env=git_env).returncode != 0:
+            return False, f"could not checkout {ref}"
+        return _auto_submodules_and_lfs(src, git_env)
+
+    if pr_num:
+        ref = f"refs/heads/lander/{pr_num}"
+        if subprocess.run(["git", "fetch", "-q", "origin", ref]).returncode != 0:
+            return False, f"could not fetch {ref} from origin"
+        sha = out("git", "rev-parse", "FETCH_HEAD")
+        if subprocess.run(["git", "clone", "-q", "--no-checkout", os.getcwd(), src], stderr=subprocess.DEVNULL).returncode != 0:
+            return False, "could not clone local repo"
+        if subprocess.run(["git", "-C", src, "checkout", "-q", sha]).returncode != 0:
+            return False, f"could not checkout {ref}"
+        return _auto_submodules_and_lfs(src, dict(os.environ))
+
+    index = os.path.join(box, "index")
+    mine = {**os.environ, "GIT_INDEX_FILE": index}
+    shutil.copy(out("git", "rev-parse", "--git-path", "index"), index)
+    out("git", "add", "-A", env=mine)
+    out("git", "clone", "-q", "--no-checkout", os.getcwd(), src, stderr=subprocess.DEVNULL)
+    out("git", "checkout-index", "-a", f"--prefix={src}/", env=mine)
+    os.replace(index, os.path.join(src, ".git", "index"))
+    return _auto_submodules_and_lfs(src, dict(os.environ))
+
+
+def cmd_init(public: bool = False) -> int:
+    targets = [
+        ("ci.toml", DEFAULT_CI_TOML),
+        ("ci/Containerfile", DEFAULT_CONTAINERFILE),
+        (".forgejo/workflows/check.yml", DEFAULT_FORGEJO_CHECK),
+    ]
+    if public:
+        targets.append((".github/workflows/check.yml", DEFAULT_GITHUB_CHECK))
+    wrote = []
+    for path, content in targets:
+        if not os.path.exists(path):
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            wrote.append(path)
+    say(f"initialized {', '.join(wrote)}" if wrote else "already initialized")
+    return 0
+
+
+def parse_args(argv: list[str]) -> dict:
+    opts = {
+        "verdict": None,
+        "assert_pass": None,
+        "retryable": None,
+        "native": False,
+        "public": False,
+        "rest": [],
+    }
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--verdict" and i + 1 < len(argv):
+            opts["verdict"] = argv[i + 1]
+            i += 2
+        elif a == "--assert-pass" and i + 1 < len(argv):
+            opts["assert_pass"] = argv[i + 1]
+            i += 2
+        elif a == "--retryable" and i + 1 < len(argv):
+            opts["retryable"] = argv[i + 1]
+            i += 2
+        elif a == "--native":
+            opts["native"] = True
+            i += 1
+        elif a == "--public":
+            opts["public"] = True
+            i += 1
+        elif a == "--":
+            opts["rest"].extend(argv[i + 1:])
+            break
+        else:
+            opts["rest"].append(a)
+            i += 1
+    return opts
+
+
+def main(argv: list[str]) -> int:
+    start = time.time()
+    opts = parse_args(argv)
+    if opts["assert_pass"]:
+        return cmd_assert_pass(opts["assert_pass"])
+    if opts["retryable"]:
+        return cmd_retryable(opts["retryable"])
+
+    rest = opts["rest"]
+    if rest and rest[0] == "init":
+        return cmd_init(public=opts["public"])
+
+    action = "check"
+    pr_num: str | None = None
+    release_stage: str | None = None
+    target: str | None = None
+    override_cmd: list[str] | None = None
+
+    if rest:
+        if rest[0] == "pr":
+            if len(rest) < 2:
+                say("usage: ci pr <n> [target]")
+                return 1
+            action = "pr"
+            pr_num = rest[1]
+            target = rest[2] if len(rest) > 2 else None
+        elif rest[0] == "release":
+            if len(rest) < 2 or rest[1] not in ("build", "verify", "publish"):
+                say("usage: ci release build|verify|publish [target]")
+                return 1
+            action = "release"
+            release_stage = rest[1]
+            target = rest[2] if len(rest) > 2 else None
+        elif rest[0] == "deploy":
+            action = "deploy"
+            target = rest[1] if len(rest) > 1 else None
+        elif rest[0] == "check":
+            action = "check"
+            target = rest[1] if len(rest) > 1 else None
+        else:
+            override_cmd = rest
+
+    verdict_path = opts["verdict"]
+    direct_ci_fetch = bool(env("GITHUB_ACTIONS") and not os.path.exists(".git"))
+    if not direct_ci_fetch:
+        os.chdir(out("git", "rev-parse", "--show-toplevel"))
+
+    root = env("CI_HOME", os.path.expanduser("~/.cache/ci"))
+    full_kb = int(env("CI_CACHE_KB", "10000000"))
+    os.makedirs(root, exist_ok=True)
+    raw_repo = env("GITHUB_REPOSITORY") or os.path.basename(os.getcwd())
+    repo_key = re.sub(r"[^A-Za-z0-9_.-]+", "__", raw_repo.strip("/"))
+    home = os.path.join(root, repo_key)
+    os.makedirs(home, exist_ok=True)
+
+    choosing = lock(os.path.join(home, "choose"))
+    box = tempfile.mkdtemp(prefix="run-", dir=home)
+    caches = sorted(d for d in os.listdir(home) if d.startswith("cache-") and "." not in d)
+    cache = (
+        os.path.join(home, caches[-1])
+        if caches and not os.path.exists(os.path.join(home, caches[-1] + ".full"))
+        else os.path.join(home, f"cache-{time.time_ns()}")
+    )
+    os.makedirs(cache, exist_ok=True)
+    locks = [lock(box), lock(cache, shared=True)]
+    unlock(choosing)
+
+    for sub in ("home", "work", "reports"):
+        os.mkdir(os.path.join(box, sub))
+
+    engine: str | None = None
+    try:
+        ok, err_msg = prepare_src(root, repo_key, box, direct_ci_fetch, pr_num=pr_num)
+        if not ok:
+            write_verdict(verdict_path, "no_result", detail=err_msg, kind="fetch", retryable=True)
+            say(f"no result: {err_msg}. This is not a failed test")
+            return 75
+
+        src = os.path.join(box, "src")
+        try:
+            cfg = load_config(src, target=target)
+        except (ValueError, tomllib.TOMLDecodeError) as e:
+            write_verdict(verdict_path, "fail", rc=1, detail=str(e), kind="config", retryable=False)
+            say(f"failed: invalid ci.toml: {e}")
+            return 1
+
+        mounts, mount_err = resolve_mounts(cfg.get("mounts") or [])
+        if mount_err:
+            write_verdict(verdict_path, "fail", rc=1, detail=mount_err, kind="mount", retryable=False)
+            say(f"failed: {mount_err}")
+            return 1
+
+        if override_cmd is not None:
+            cmd = override_cmd
+        elif action == "release":
+            stage_cmd = (cfg["release"] or {}).get(release_stage or "")
+            if not stage_cmd:
+                if release_stage in ("verify", "publish"):
+                    write_verdict(verdict_path, "pass", rc=0, detail=f"no release.{release_stage} configured", kind="pass")
+                    say(f"no [release].{release_stage} configured; skipping")
+                    return 0
+                msg = f"missing [release].{release_stage} in ci.toml"
+                write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="config", retryable=False)
+                say(f"failed: {msg}")
+                return 1
+            cmd = parse_cmd(stage_cmd)
+        elif action == "deploy":
+            if not cfg["deploy"]:
+                msg = "missing [hooks].deploy in ci.toml"
+                write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="config", retryable=False)
+                say(f"failed: {msg}")
+                return 1
+            cmd = parse_cmd(cfg["deploy"])
+        else:
+            if not cfg["check"]:
+                msg = "no check hook configured in ci.toml and no ci/check found"
+                write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="config", retryable=False)
+                say(f"failed: {msg}")
+                return 1
+            cmd = parse_cmd(cfg["check"])
+
+        if not cmd or not cmd[0].strip():
+            msg = "the command to run is empty"
+            write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="config", retryable=False)
+            say(f"failed: {msg}")
+            return 1
+
+        dist_dir = None
+        if action == "release":
+            dist_dir = os.path.abspath(env("CI_DIST") or os.path.join(os.getcwd(), "dist"))
+        keep_publish_env = action == "deploy" or (action == "release" and release_stage == "publish")
+
+        mode = "native" if opts["native"] else default_mode()
+        if mode == "native" and mounts:
+            msg = "named mounts require container mode for read-only enforcement"
+            write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="config", retryable=False)
+            say(f"failed: {msg}")
+            return 1
+        if mode == "container":
+            recipe_path = os.path.join(src, cfg["image"])
+            if not os.path.isfile(recipe_path):
+                msg = f"missing {cfg['image']} (container mode is fail-closed)"
+                write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="missing_image", retryable=False)
+                say(f"failed: {msg}")
+                return 1
+            engine = detect_engine()
+            if not engine:
+                msg = "neither podman nor docker is installed"
+                write_verdict(verdict_path, "no_result", detail=msg, kind="infra", retryable=True)
+                say(f"no result: {msg}. This is not a failed test")
+                return 75
+
+        limit = cfg["timeout"]
+        left = lambda: limit - (time.time() - start)
+        attempt = int(env("CI_ATTEMPT") or env("GITHUB_RUN_ATTEMPT") or "1")
+
+        if mode == "native":
+            if cfg["fetch"] and action not in ("release", "deploy"):
+                fcmd = parse_cmd(cfg["fetch"])
+                for wait in (1, 5, 0):
+                    fout, frc = run_native(box, cache, left(), fcmd, mounts=mounts)
+                    if fout == "done" and frc == 0:
+                        break
+                    if fout == "timeout":
+                        msg = f"fetch exceeded {limit}s limit"
+                        write_verdict(verdict_path, "timeout", detail=msg, kind="timeout", retryable=attempt < 2)
+                        say(f"timeout: {msg}")
+                        return 124
+                    if wait:
+                        time.sleep(wait)
+                else:
+                    msg = "fetch hook failed"
+                    write_verdict(verdict_path, "no_result", detail=msg, kind="fetch", retryable=True)
+                    say(f"no result: {msg}. This is not a failed test")
+                    return 75
+            say(f"running {' '.join(cmd)} natively")
+            outcome, rc = run_native(
+                box,
+                cache,
+                left(),
+                cmd,
+                mounts=mounts,
+                dist_dir=dist_dir,
+                keep_publish_env=keep_publish_env,
+            )
+        else:
+            image, err_kind, detail = ensure_tools(engine, root, repo_key, src, cfg)
+            if err_kind == "fail":
+                write_verdict(verdict_path, "fail", rc=1, detail=detail, kind="build", retryable=False)
+                say(f"failed: {detail}")
+                return 1
+            if err_kind == "no_result":
+                write_verdict(verdict_path, "no_result", detail=detail, kind="infra", retryable=True)
+                say(f"no result: {detail}. This is not a failed test")
+                return 75
+
+            if cfg["fetch"] and action not in ("release", "deploy"):
+                fcmd = parse_cmd(cfg["fetch"])
+                for wait in (1, 5, 0):
+                    fout, frc = run_container(engine, image, box, cache, cfg, left(), fcmd, mounts=mounts)
+                    if fout == "done" and frc == 0:
+                        break
+                    if fout == "timeout":
+                        msg = f"fetch exceeded {limit}s limit"
+                        write_verdict(verdict_path, "timeout", detail=msg, kind="timeout", retryable=attempt < 2)
+                        say(f"timeout: {msg}")
+                        return 124
+                    if wait:
+                        time.sleep(wait)
+                else:
+                    msg = "fetch hook failed"
+                    write_verdict(verdict_path, "no_result", detail=msg, kind="fetch", retryable=True)
+                    say(f"no result: {msg}. This is not a failed test")
+                    return 75
+
+            net = None if (action == "deploy" or (action == "release" and release_stage in ("build", "publish"))) else cfg.get("network", "none")
+            say(f"running {' '.join(cmd)} with {image[-64:][:12]}")
+            outcome, rc = run_container(
+                engine,
+                image,
+                box,
+                cache,
+                cfg,
+                left(),
+                cmd,
+                network=net,
+                mounts=mounts,
+                dist_dir=dist_dir,
+                keep_publish_env=keep_publish_env,
+            )
+
+        write_junit_summary(os.path.join(box, "reports"), env("GITHUB_STEP_SUMMARY"))
+
+        if outcome == "timeout":
+            msg = f"{' '.join(cmd)} exceeded {limit}s limit"
+            write_verdict(verdict_path, "timeout", detail=msg, kind="timeout", retryable=attempt < 2)
+            say(f"timeout: {msg}")
+            return 124
+        if outcome == "oom":
+            msg = f"{' '.join(cmd)} ran out of memory (limit {cfg['memory']})"
+            write_verdict(verdict_path, "fail", rc=137, detail=msg, kind="oom", retryable=False)
+            say(f"failed: {msg}")
+            return 1
+        if outcome == "cut" or rc is None:
+            msg = f"{' '.join(cmd)} was cut off"
+            write_verdict(verdict_path, "no_result", detail=msg, kind="cut", retryable=True)
+            say(f"no result: {msg}. This is not a failed test")
+            return 75
+        if rc == 0:
+            write_verdict(verdict_path, "pass", rc=0, detail="", kind="pass", retryable=False)
+            say("passed")
+            return 0
+        msg = f"{' '.join(cmd)} exited {rc}"
+        write_verdict(verdict_path, "fail", rc=rc, detail=msg, kind="fail", retryable=False)
+        say(f"failed: {msg}")
+        return 1
+    finally:
+        try:
+            tidy(engine, home, cache, [l for l in locks if l is not None], full_kb)
+        except Exception as e:
+            say(f"could not tidy up: {e!r}")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:
+        say(f"no result: {e!r}. This is not a failed test")
+        sys.exit(75)

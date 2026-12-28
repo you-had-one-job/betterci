@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for bin/ci."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+CI_BIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "ci"))
+GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+
+
+def load_ci():
+    loader = importlib.machinery.SourceFileLoader("ci_mod", CI_BIN)
+    spec = importlib.util.spec_from_loader("ci_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def mk_repo(d: str, files: dict[str, str]):
+    os.makedirs(d, exist_ok=True)
+    env = {**os.environ, **GIT_ENV}
+    subprocess.run(["git", "-C", d, "init", "-q", "-b", "main"], env=env, check=True)
+    subprocess.run(["git", "-C", d, "config", "user.name", "dev"], env=env, check=True)
+    subprocess.run(["git", "-C", d, "config", "user.email", "dev@example.invalid"], env=env, check=True)
+    for k, v in files.items():
+        p = os.path.join(d, k)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(v)
+        if k.startswith("ci/check") or k.startswith("ci/fetch"):
+            os.chmod(p, 0o755)
+    subprocess.run(["git", "-C", d, "add", "-A"], env=env, check=True)
+    subprocess.run(["git", "-C", d, "commit", "-q", "-m", "init"], env=env, check=True)
+
+
+def run_ci(repo: str, extra_env: dict, *args):
+    env = {**os.environ, **GIT_ENV, **extra_env}
+    return subprocess.run([sys.executable, CI_BIN, *args], cwd=repo, env=env, capture_output=True, text=True)
+
+
+def mk_fake_engine(bin_dir: str, name: str, script: str):
+    p = os.path.join(bin_dir, name)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write("#!/usr/bin/env python3\n" + script)
+    os.chmod(p, 0o755)
+
+
+class TestCI(unittest.TestCase):
+    def test_fail_closed_container_mode_missing_containerfile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "proj")
+            mk_repo(repo, {"ci/check": "#!/bin/sh\nexit 0\n"})
+            verdict = os.path.join(tmp, "verdict.json")
+            r = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "container"}, "--verdict", verdict)
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("fail-closed", r.stderr)
+            with open(verdict, encoding="utf-8") as f:
+                v = json.load(f)
+            self.assertEqual(v["verdict"], "fail")
+            self.assertFalse(v["retryable"])
+
+    def test_blank_command_is_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "proj")
+            mk_repo(repo, {"ci.toml": '[hooks]\ncheck = "  "\n'})
+            r = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "native"})
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("command to run is empty", r.stderr)
+
+    def test_native_mode_pass_and_child_reap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "nat")
+            pidfile = os.path.join(tmp, "child.pid")
+            mk_repo(repo, {"ci/check": f"#!/bin/sh\nsleep 300 &\necho $! > {pidfile}\nexit 0\n"})
+            verdict = os.path.join(tmp, "v.json")
+            r = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "native"}, "--verdict", verdict)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(pidfile, encoding="utf-8") as f:
+                child_pid = int(f.read().strip())
+            time.sleep(0.1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+            self.assertEqual(run_ci(repo, {}, "--assert-pass", verdict).returncode, 0)
+            self.assertEqual(run_ci(repo, {}, "--retryable", verdict).returncode, 1)
+
+    def test_native_timeout_and_retryable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "to")
+            mk_repo(repo, {
+                "ci.toml": 'timeout = 1\n[hooks]\ncheck = "sh -c \'sleep 30\'"\n',
+            })
+            verdict = os.path.join(tmp, "v.json")
+            r = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "native", "CI_ATTEMPT": "1"}, "--verdict", verdict)
+            self.assertEqual(r.returncode, 124, r.stderr)
+            self.assertEqual(run_ci(repo, {}, "--assert-pass", verdict).returncode, 1)
+            self.assertEqual(run_ci(repo, {}, "--retryable", verdict).returncode, 0)
+
+            r2 = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "native", "CI_ATTEMPT": "2"}, "--verdict", verdict)
+            self.assertEqual(r2.returncode, 124, r2.stderr)
+            self.assertEqual(run_ci(repo, {}, "--retryable", verdict).returncode, 1)
+
+    def test_ci_toml_targets_and_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "targets")
+            mk_repo(repo, {
+                "ci.toml": (
+                    '[hooks]\ncheck = "sh -c \'echo main-check\'"\n'
+                    '[targets.fast]\ncheck = "sh -c \'echo fast-target\'"\n'
+                    '[release]\nbuild = "sh -c \'echo rel-build\'"\n'
+                    'verify = "sh -c \'echo rel-verify\'"\n'
+                    'publish = "sh -c \'echo rel-publish\'"\n'
+                ),
+            })
+            env = {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "native"}
+            r = run_ci(repo, env, "check", "fast")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("fast-target", r.stdout)
+            for stage in ("build", "verify", "publish"):
+                rs = run_ci(repo, env, "release", stage)
+                self.assertEqual(rs.returncode, 0, rs.stderr)
+                self.assertIn(f"rel-{stage}", rs.stdout)
+
+    def test_junit_xml_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "junit")
+            xml = (
+                '<testsuite tests="3" failures="1">'
+                '<testcase classname="pkg" name="ok1" time="0.1"/>'
+                '<testcase classname="pkg" name="slow" time="2.5"/>'
+                '<testcase classname="pkg" name="bad" time="0.5"><failure message="boom"/></testcase>'
+                '</testsuite>'
+            )
+            mk_repo(repo, {
+                "ci.toml": f'[hooks]\ncheck = "sh -c \'cat > $CI_REPORTS/out.xml; exit 0\'"\n',
+            })
+            # Write XML via script file to avoid shell quoting noise
+            with open(os.path.join(repo, "emit.sh"), "w", encoding="utf-8") as f:
+                f.write(f"#!/bin/sh\ncat <<'EOF' > \"$CI_REPORTS/out.xml\"\n{xml}\nEOF\n")
+            os.chmod(os.path.join(repo, "emit.sh"), 0o755)
+            with open(os.path.join(repo, "ci.toml"), "w", encoding="utf-8") as f:
+                f.write('[hooks]\ncheck = "./emit.sh"\n')
+            subprocess.run(["git", "-C", repo, "add", "-A"], env={**os.environ, **GIT_ENV}, check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "emit"], env={**os.environ, **GIT_ENV}, check=True)
+            summary = os.path.join(tmp, "summary.md")
+            r = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "native", "GITHUB_STEP_SUMMARY": summary})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(summary, encoding="utf-8") as f:
+                text = f.read()
+            self.assertIn("Total: 3 | Passed: 2 | Failed: 1", text)
+            self.assertIn("`pkg.bad`", text)
+            self.assertIn("`pkg.slow` (2.50s)", text)
+
+    def test_container_invariants_with_fake_podman(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            fd_log = os.path.join(tmp, "fds.json")
+            argv_log = os.path.join(tmp, "argv.json")
+            fake = f"""
+import json, os, sys
+args = sys.argv[1:]
+mode = os.environ.get("FAKE_MODE", "pass")
+if args[0] == "image" and args[1] == "inspect":
+    if mode in ("pull_missing", "bad_recipe", "net_err", "auth_fallback"):
+        sys.exit(1)
+    print("sha256:abcdef1234567890")
+    sys.exit(0)
+if args[0] == "pull":
+    if mode == "pull_missing":
+        print("Error: manifest unknown", file=sys.stderr); sys.exit(125)
+    if mode == "auth_fallback":
+        print("Error: 403 Forbidden", file=sys.stderr); sys.exit(125)
+    print("sha256:abcdef1234567890")
+    sys.exit(0)
+if args[0] == "build":
+    if mode == "bad_recipe":
+        print("Error: STEP failed", file=sys.stderr); sys.exit(1)
+    if mode == "net_err":
+        print("Error: connection refused", file=sys.stderr); sys.exit(1)
+    iid = args[args.index("--iidfile") + 1]  # Docker replaces this file instead of writing to it
+    open(iid + ".new", "w").write("sha256:1111222233334444")
+    os.replace(iid + ".new", iid)
+    sys.exit(0)
+if args[0] == "tag":
+    assert args[1], args
+    sys.exit(0)
+if args[0] == "push":
+    assert len(args) == 3 and args[1] == "-q", args
+    sys.exit(0)
+if args[0] == "inspect":
+    print("true" if mode == "oom" else "false")
+    sys.exit(0)
+if args[0] == "rm":
+    if mode == "rm_fails":
+        print("rm timed out", file=sys.stderr); sys.exit(1)
+    sys.exit(0)
+if args[0] == "run":
+    assert "--init" in args
+    assert "--rm" not in args
+    open({argv_log!r}, "w").write(json.dumps(args))
+    leaked = []
+    for fd in range(3, 64):
+        try:
+            os.fstat(fd)
+            leaked.append(fd)
+        except OSError:
+            pass
+    open({fd_log!r}, "w").write(json.dumps(leaked))
+    box = next(a[:-4] for a in args if a.endswith(":/ci"))
+    if mode in ("pass", "rm_fails", "auth_fallback"):
+        open(f"{{box}}/result", "w").write("0\\n")
+        sys.exit(0)
+    if mode in ("oom", "cut"):
+        sys.exit(137)
+sys.exit(0)
+"""
+            mk_fake_engine(bin_dir, "podman", fake)
+            repo = os.path.join(tmp, "cont")
+            mk_repo(repo, {
+                "ci/Containerfile": "FROM alpine:3.20\n",
+                "ci.toml": 'capabilities = ["NET_ADMIN"]\n[hooks]\ncheck = "ci/check"\n',
+                "ci/check": "#!/bin/sh\nexit 0\n",
+            })
+            home = os.path.join(tmp, "home")
+            base_env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CI_HOME": home, "CI_MODE": "container", "CI_ENGINE": "podman"}
+
+            r = run_ci(repo, {**base_env, "FAKE_MODE": "pass"})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(fd_log, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), [])
+            with open(argv_log, encoding="utf-8") as f:
+                run_args = json.load(f)
+            self.assertIn("--cap-add", run_args)
+            self.assertIn("NET_ADMIN", run_args)
+            self.assertTrue(os.listdir(os.path.join(home, "used")))
+
+            self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "oom"}).returncode, 1)
+            self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "cut"}).returncode, 75)
+            self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "rm_fails"}).returncode, 0)
+            self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "bad_recipe"}).returncode, 1)
+            self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "net_err"}).returncode, 75)
+            self.assertEqual(run_ci(repo, {**base_env, "CI_REGISTRY": "ghcr.io/org", "FAKE_MODE": "auth_fallback"}).returncode, 0)
+
+    def test_mounts_allowlist_scrubbed_env_and_deploy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "mnt")
+            fixture_dir = os.path.join(tmp, "re-roots-data")
+            os.makedirs(fixture_dir)
+            with open(os.path.join(fixture_dir, "marker.txt"), "w", encoding="utf-8") as f:
+                f.write("ok\n")
+            mk_repo(repo, {
+                "ci.toml": (
+                    '[hooks]\n'
+                    'check = "sh -c \'test -z $GITHUB_TOKEN && test -z $DEPLOY_TOKEN\'"\n'
+                    'deploy = "sh -c \'test -n $GITHUB_TOKEN && test -n $DEPLOY_TOKEN && echo deployed\'"\n'
+                    '[release]\n'
+                    'build = "sh -c \'echo built > $CI_DIST/out.bin\'"\n'
+                ),
+            })
+            base_env = {
+                "CI_HOME": os.path.join(tmp, "home"),
+                "CI_MODE": "native",
+                "GITHUB_TOKEN": "secret-tok",
+                "DEPLOY_TOKEN": "dep-tok",
+            }
+            # Native checks scrub both GITHUB_TOKEN and DEPLOY_TOKEN
+            r_ok = run_ci(repo, base_env, "check")
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+            # deploy hook keeps publish env
+            r_dep = run_ci(repo, base_env, "deploy")
+            self.assertEqual(r_dep.returncode, 0, r_dep.stderr)
+            self.assertIn("deployed", r_dep.stdout)
+
+            # release build populates CI_DIST; optional verify/publish skip cleanly when unset
+            dist = os.path.join(tmp, "dist")
+            r_bld = run_ci(repo, {**base_env, "CI_DIST": dist}, "release", "build")
+            self.assertEqual(r_bld.returncode, 0, r_bld.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(dist, "out.bin")))
+            self.assertEqual(run_ci(repo, {**base_env, "CI_DIST": dist}, "release", "verify").returncode, 0)
+            self.assertEqual(run_ci(repo, {**base_env, "CI_DIST": dist}, "release", "publish").returncode, 0)
+
+            # Named mounts fail closed when unallowlisted AND in native mode (no RO enforcement)
+            mnt_repo = os.path.join(tmp, "mnt-ro")
+            mk_repo(mnt_repo, {
+                "ci.toml": 'mounts = ["re-roots"]\n[hooks]\ncheck = "true"\n',
+            })
+            r_deny = run_ci(mnt_repo, base_env, "check")
+            self.assertEqual(r_deny.returncode, 1)
+            self.assertIn("not allowlisted", r_deny.stderr)
+            allow_env = {**base_env, "CI_DATA_MOUNTS": f"re-roots={fixture_dir}:ro"}
+            r_native_mnt = run_ci(mnt_repo, allow_env, "check")
+            self.assertEqual(r_native_mnt.returncode, 1)
+            self.assertIn("container mode", r_native_mnt.stderr)
+
+    def test_ci_pr_fetches_lander_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = os.path.join(tmp, "origin.git")
+            subprocess.run(["git", "init", "-q", "--bare", "-b", "main", origin], env={**os.environ, **GIT_ENV}, check=True)
+            repo = os.path.join(tmp, "work")
+            mk_repo(repo, {"ci/check": "#!/bin/sh\ntest -f marker\n"})
+            subprocess.run(["git", "-C", repo, "remote", "add", "origin", origin], env={**os.environ, **GIT_ENV}, check=True)
+            subprocess.run(["git", "-C", repo, "push", "-q", "origin", "main"], env={**os.environ, **GIT_ENV}, check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-q", "-b", "feat"], env={**os.environ, **GIT_ENV}, check=True)
+            with open(os.path.join(repo, "marker"), "w", encoding="utf-8") as f:
+                f.write("ok\n")
+            subprocess.run(["git", "-C", repo, "add", "marker"], env={**os.environ, **GIT_ENV}, check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "add marker"], env={**os.environ, **GIT_ENV}, check=True)
+            subprocess.run(["git", "-C", repo, "push", "-q", "origin", "HEAD:refs/heads/lander/42"], env={**os.environ, **GIT_ENV}, check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-q", "main"], env={**os.environ, **GIT_ENV}, check=True)
+
+            r = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "native"}, "pr", "42")
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_ci_init_and_concurrent_cache_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = os.path.join(tmp, "empty")
+            mk_repo(empty, {"README.md": "hi\n"})
+            self.assertEqual(run_ci(empty, {"CI_HOME": os.path.join(tmp, "home")}, "init").returncode, 0)
+            self.assertTrue(os.path.isfile(os.path.join(empty, "ci.toml")))
+            self.assertTrue(os.path.isfile(os.path.join(empty, "ci", "Containerfile")))
+            self.assertTrue(os.path.isfile(os.path.join(empty, ".forgejo", "workflows", "check.yml")))
+            self.assertFalse(os.path.exists(os.path.join(empty, ".github", "workflows", "check.yml")))
+            self.assertEqual(run_ci(empty, {"CI_HOME": os.path.join(tmp, "home")}, "init", "--public").returncode, 0)
+            self.assertTrue(os.path.isfile(os.path.join(empty, ".github", "workflows", "check.yml")))
+
+            repo = os.path.join(tmp, "nat")
+            mk_repo(repo, {"ci/check": "#!/bin/sh\necho x > \"$XDG_CACHE_HOME/f$$\"\nsleep 0.05\nexit 0\n"})
+            home = os.path.join(tmp, "home_rot")
+            exits = []
+            def worker():
+                exits.append(run_ci(repo, {"CI_HOME": home, "CI_MODE": "native", "CI_CACHE_KB": "0", "GITHUB_REPOSITORY": ""}).returncode)
+            ts = [threading.Thread(target=worker) for _ in range(8)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+            self.assertEqual(exits, [0] * 8)
+            leftover = [x for x in os.listdir(os.path.join(home, "nat")) if x.startswith("run-")]
+            self.assertEqual(leftover, [])
+
+    def test_bounded_tool_image_eviction(self):
+        ci_mod = load_ci()
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            rmi_log = os.path.join(tmp, "rmi.log")
+            fake = f"""
+import sys
+args = sys.argv[1:]
+if args[0] == "rmi":
+    with open({rmi_log!r}, "a", encoding="utf-8") as f:
+        f.write(" ".join(args) + "\\n")
+sys.exit(0)
+"""
+            mk_fake_engine(bin_dir, "podman", fake)
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CI_MAX_IMAGES": "2"}):
+                for i in (1, 2, 3):
+                    ci_mod.record_image_use("podman", tmp, "proj", f"tag{i}", f"localhost/tools:tag{i}", prune=True)
+                    time.sleep(0.02)
+            with open(rmi_log, encoding="utf-8") as f:
+                removed = f.read().splitlines()
+            self.assertEqual(removed, ["rmi localhost/tools:tag1"])
+            remaining = sorted(os.listdir(os.path.join(tmp, "used", "proj")))
+            self.assertEqual(remaining, ["tag2", "tag3"])
+
+    def test_origin_prefix_and_linux_target_fallback(self):
+        ci_mod = load_ci()
+        self.assertEqual(
+            ci_mod._origin_prefix("https://forge.example.invalid/org/repo.git"),
+            "https://forge.example.invalid/",
+        )
+        self.assertEqual(
+            ci_mod._origin_prefix("http://127.0.0.1:3000/org/repo.git"),
+            "http://127.0.0.1:3000/",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "ci.toml"), "w", encoding="utf-8") as f:
+                f.write('[hooks]\ncheck = "ci/check"\n')
+            cfg = ci_mod.load_config(tmp, target="linux")
+            self.assertEqual(cfg["check"], "ci/check")
+            with self.assertRaises(ValueError):
+                ci_mod.load_config(tmp, target="nonexistent")
+
+    def test_deploy_token_and_env_forwarded_only_on_deploy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            argv_log = os.path.join(tmp, "argv.json")
+            fake = f"""
+import json, os, sys
+args = sys.argv[1:]
+if args[0] == "image" and args[1] == "inspect":
+    print("sha256:abcdef1234567890")
+    sys.exit(0)
+if args[0] == "run":
+    with open({argv_log!r}, "w", encoding="utf-8") as f:
+        json.dump(args, f)
+    box = next(a[:-4] for a in args if a.endswith(":/ci"))
+    with open(f"{{box}}/result", "w", encoding="utf-8") as f:
+        f.write("0\\n")
+    sys.exit(0)
+sys.exit(0)
+"""
+            mk_fake_engine(bin_dir, "podman", fake)
+            repo = os.path.join(tmp, "dep")
+            mk_repo(repo, {
+                "ci/Containerfile": "FROM alpine:3.20\n",
+                "ci.toml": '[hooks]\ncheck = "ci/check"\ndeploy = "ci/deploy"\n',
+                "ci/check": "#!/bin/sh\nexit 0\n",
+                "ci/deploy": "#!/bin/sh\nexit 0\n",
+            })
+            base_env = {
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "CI_HOME": os.path.join(tmp, "home"),
+                "CI_MODE": "container",
+                "CI_ENGINE": "podman",
+                "DEPLOY_TOKEN": "dep-secret",
+                "DEPLOY_ENV": "staging",
+            }
+            r_chk = run_ci(repo, base_env, "check")
+            self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+            with open(argv_log, encoding="utf-8") as f:
+                chk_args = json.load(f)
+            self.assertNotIn("DEPLOY_TOKEN", chk_args)
+            self.assertFalse(any(a.startswith("DEPLOY_TOKEN=") for a in chk_args))
+            self.assertNotIn("DEPLOY_ENV", chk_args)
+
+            r_dep = run_ci(repo, base_env, "deploy")
+            self.assertEqual(r_dep.returncode, 0, r_dep.stderr)
+            with open(argv_log, encoding="utf-8") as f:
+                dep_args = json.load(f)
+            # Passed by variable name only so secret values never appear in process argv.
+            self.assertIn("DEPLOY_TOKEN", dep_args)
+            self.assertIn("DEPLOY_ENV", dep_args)
+            self.assertFalse(any("dep-secret" in a for a in dep_args))
+
+    def test_parse_cmd_windows_quote_stripping(self):
+        ci_mod = load_ci()
+        with mock.patch.object(ci_mod, "IS_WINDOWS", True):
+            self.assertEqual(
+                ci_mod.parse_cmd('cmd.exe /c "echo hello" \'world\''),
+                ["cmd.exe", "/c", "echo hello", "world"],
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

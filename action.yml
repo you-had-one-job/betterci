@@ -1,0 +1,68 @@
+name: betterci
+description: Run a project check, deploy, or release stage via you-had-one-job/betterci bin/ci.
+inputs:
+  command:
+    description: Subcommand passed to ci (check, deploy, release build|verify|publish)
+    required: false
+    default: check
+  target:
+    description: Optional ci.toml target name
+    required: false
+    default: ""
+  mode:
+    description: Execution mode (container or native)
+    required: false
+    default: ""
+  registry:
+    description: Optional container registry prefix for cached tool images
+    required: false
+    default: ""
+  verdict_file:
+    description: Optional path to write JSON verdict
+    required: false
+    default: ""
+  assert_pass:
+    description: Assert verdict file recorded pass
+    required: false
+    default: ""
+  retryable:
+    description: Exit 0 iff verdict file is retryable
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Run ci
+      shell: bash
+      env:
+        CI_MODE: ${{ inputs.mode }}
+        CI_REGISTRY: ${{ inputs.registry }}
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_VERDICT_FILE: ${{ inputs.verdict_file }}
+        INPUT_ASSERT_PASS: ${{ inputs.assert_pass }}
+        INPUT_RETRYABLE: ${{ inputs.retryable }}
+      run: |
+        py=python3
+        command -v "$py" >/dev/null 2>&1 || py=python
+        if [ -n "$INPUT_ASSERT_PASS" ]; then
+          exec "$py" "$ACTION_PATH/bin/ci" --assert-pass "$INPUT_ASSERT_PASS"
+        fi
+        if [ -n "$INPUT_RETRYABLE" ]; then
+          exec "$py" "$ACTION_PATH/bin/ci" --retryable "$INPUT_RETRYABLE"
+        fi
+        if [ "$INPUT_COMMAND" = "denylist-scan" ]; then
+          exec "$py" "$ACTION_PATH/bin/denylist-scan" --verdict "$INPUT_VERDICT_FILE"
+        fi
+        args=()
+        if [ -n "$INPUT_VERDICT_FILE" ]; then
+          args+=(--verdict "$INPUT_VERDICT_FILE")
+        fi
+        # shellcheck disable=SC2206
+        cmd_parts=($INPUT_COMMAND)
+        args+=("${cmd_parts[@]}")
+        if [ -n "$INPUT_TARGET" ]; then
+          args+=("$INPUT_TARGET")
+        fi
+        exec "$py" "$ACTION_PATH/bin/ci" "${args[@]}"
