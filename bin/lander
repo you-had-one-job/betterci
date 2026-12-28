@@ -1,0 +1,1355 @@
+#!/usr/bin/env python3
+"""Stateless one-step PR landing service for Forgejo 17+.
+
+Each PR is checked once on top of its target branch plus the PRs ahead of it,
+then fast-forward merged with the exact commits that passed.
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import datetime as dt
+import fnmatch
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import traceback
+import urllib.error
+import urllib.request
+
+TRIES = 3
+NO_RUNNER_S = 1800  # after this, others stop queueing behind a check that never starts
+CACHE_S = 7 * 86400
+RUNNER_CACHE_TTL_S = 30.0
+BRANCH_PREFIX = "lander/"
+
+CI_FAILED_RE = re.compile(r"(?m)^(?:\S+Z\s+)?ci: failed:\s*(.+)")
+CI_TIMEOUT_RE = re.compile(r"(?m)^(?:\S+Z\s+)?ci: timeout:\s*(.+)")
+CI_NORESULT_RE = re.compile(r"(?m)^(?:\S+Z\s+)?ci: no result:\s*(.+)")
+WIP_RE = re.compile(r"^(?:wip:|\[wip\])\s*", re.IGNORECASE)
+HANDLED_EVENTS = {
+    "action_run_failure",
+    "action_run_recover",
+    "action_run_success",
+    "workflow_job",
+    "workflow_job_success",
+    "workflow_job_failure",
+    "workflow_job_cancelled",
+    "pull_request",
+    "pull_request_sync",
+    "pull_request_label",
+    "pull_request_assign",
+    "pull_request_review_approved",
+    "pull_request_review_rejected",
+    "pull_request_review_comment",
+    "push",
+}
+
+
+class Refused(Exception):
+    pass
+
+
+class ForgeClient:
+    def __init__(self, base_url: str, token: str):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+
+    def api(self, method: str, path: str, body=None, raw: bool = False):
+        req = urllib.request.Request(
+            f"{self.base_url}/api/v1/{path}",
+            method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={
+                "Authorization": f"token {self.token}",
+                "Content-Type": "application/json",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                text = r.read()
+        except urllib.error.HTTPError as e:
+            raise Refused(f"{e.code} {e.read().decode(errors='replace')[:200]}") from None
+        return text.decode(errors="replace") if raw else (json.loads(text) if text else None)
+
+    def pages(self, path: str, max_pages: int = 20):
+        out, n = [], 1
+        while n <= max_pages:
+            sep = "&" if "?" in path else "?"
+            got = self.api("GET", f"{path}{sep}limit=50&page={n}")
+            if not got:
+                break
+            out.extend(got)
+            if len(got) < 50:
+                break
+            n += 1
+        return out
+
+
+class RepoConfig:
+    def __init__(
+        self,
+        name: str,
+        *,
+        workflow: str = "check.yml",
+        workflows: tuple[str, ...] | None = None,
+        default_branch: str | None = None,
+        release_branches: tuple[str, ...] = ("release/*",),
+        upstream_branches: tuple[str, ...] = ("upstream/*",),
+        protected_branches: tuple[str, ...] = (),
+        internal_author_emails: tuple[str, ...] = (),
+        committer_name: str = "",
+        committer_email: str = "",
+        require_step_verdict: bool = True,
+        required_jobs: tuple[str, ...] = (),
+        review_first: bool = False,
+        max_spec: int = 5,
+        delete_branch_after_merge: bool = True,
+        late_push_window_s: int = 86400,
+    ):
+        self.name = name
+        self.workflow = workflow
+        self.workflows = tuple(workflows) if workflows else (workflow,)
+        self.default_branch = default_branch
+        self.release_branches = tuple(release_branches)
+        self.upstream_branches = tuple(upstream_branches)
+        self.protected_branches = tuple(protected_branches)
+        self.internal_author_emails = tuple(internal_author_emails)
+        self.committer_name = committer_name
+        self.committer_email = committer_email
+        self.require_step_verdict = require_step_verdict
+        self.required_jobs = tuple(required_jobs)
+        self.review_first = review_first
+        self.max_spec = max_spec
+        self.delete_branch_after_merge = delete_branch_after_merge
+        self.late_push_window_s = late_push_window_s
+
+
+def _parse_iso(ts: str | None) -> float:
+    if not ts:
+        return 0.0
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _step_map(job: dict) -> dict[str, str]:
+    steps = job.get("steps") or []
+    out: dict[str, str] = {}
+    for s in steps:
+        name = str(s.get("name", "")).strip().lower()
+        val = str(s.get("conclusion") or s.get("status") or "").strip().lower()
+        if name:
+            out[name] = val
+    return out
+
+
+def _log_tail_reason(log: str, default: str) -> str:
+    for rx in (CI_TIMEOUT_RE, CI_FAILED_RE, CI_NORESULT_RE):
+        m = list(rx.finditer(log))
+        if m:
+            return m[-1].group(1).strip()
+    lines = [ln.strip() for ln in log.splitlines() if ln.strip()]
+    return re.sub(r"^\S+Z\s+", "", lines[-1])[:180] if lines else default
+
+
+def is_wrapper_job(job: dict) -> bool:
+    """Ignore Forgejo 17's synthetic workflow_call wrapper jobs with no runs_on."""
+    runs_on = job.get("runs_on")
+    if runs_on is None:
+        return False
+    if isinstance(runs_on, str):
+        return not runs_on.strip()
+    return len(runs_on) == 0
+
+
+def classify_job(job: dict, fetch_log, *, require_step_verdict: bool = True) -> tuple[str, str]:
+    """Classify one job from its 3-step conclusions (run/verify/retryable).
+
+    Returns (kind, detail) where kind is 'busy' | 'pass' | 'fail' | 'cut'.
+    Fails closed when require_step_verdict is True and run/verify steps are missing.
+    """
+    st = str(job.get("status", "")).lower()
+    if st in ("waiting", "running", "blocked", "queued", "in_progress"):
+        return "busy", st
+    if st in ("cancelled", "skipped"):
+        return "cut", st
+
+    smap = _step_map(job)
+    has_3step = "run" in smap and "verify" in smap
+
+    if has_3step:
+        run_c = smap.get("run")
+        ver_c = smap.get("verify")
+        ret_c = smap.get("retryable")
+        if run_c == "success" and ver_c == "success":
+            if st == "success":
+                return "pass", ""
+            if "failure" in smap.values():
+                return "fail", f"another step of {job.get('name', job['id'])} failed"
+            return "cut", f"every step passed but the job says {st}"
+        if run_c == "success" and ver_c == "failure" and ret_c == "success":
+            return "cut", "fake-pass: verify failed after run succeeded"
+        if ver_c != "success" and ret_c in ("skipped", "cancelled", None, ""):
+            return "cut", "runner died before completing"
+        if run_c == "failure" and ret_c == "success":
+            return "cut", "retryable failure"
+        if run_c == "failure" and ret_c == "failure":
+            return "fail", _log_tail_reason(fetch_log(job["id"]), f"job {job.get('name', job['id'])} failed")
+        return "cut", f"incomplete 3-step verdict (run={run_c}, verify={ver_c}, retryable={ret_c})"
+
+    if require_step_verdict:
+        if st == "failure":
+            return "fail", _log_tail_reason(fetch_log(job["id"]), f"job {job.get('name', job['id'])} failed")
+        return "cut", f"missing 3-step verdict (status={st})"
+
+    if st == "success":
+        return "pass", ""
+    if st == "failure":
+        return "fail", _log_tail_reason(fetch_log(job["id"]), f"job {job.get('name', job['id'])} failed")
+    return "cut", f"unexpected status {st}"
+
+
+def _author_matches(email: str, patterns: tuple[str, ...]) -> bool:
+    e = email.strip().lower()
+    for raw in patterns:
+        p = raw.strip().lower()
+        if not p:
+            continue
+        if p.startswith("@") and e.endswith(p):
+            return True
+        if "@" not in p and e.endswith("@" + p):
+            return True
+        if e == p:
+            return True
+    return False
+
+
+class Repo:
+    def __init__(self, cfg: RepoConfig, client: ForgeClient, cache_dir: str, git_url: str | None = None, on_wake=None):
+        self.cfg = cfg
+        self.name = cfg.name
+        self.r = f"repos/{cfg.name}"
+        self.client = client
+        self.dir = os.path.join(cache_dir, cfg.name.replace("/", "__"))
+        self.url = git_url or f"{client.base_url}/{cfg.name}.git"
+        self._lock = threading.Lock()
+        self._default_branch = cfg.default_branch
+        self._sig_cache: dict[str, tuple] = {}
+        self._dispatched: dict[tuple[str, str, str], float] = {}
+        self._runner_cache: tuple[float, set[str] | None] = (0.0, None)
+        self._on_wake = on_wake
+
+    def git(self, *args, data=None, ok=(0,), extra_env: dict[str, str] | None = None):
+        env = {
+            **os.environ,
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "http.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: token {self.client.token}",
+            "GIT_CONFIG_KEY_1": "gc.auto",
+            "GIT_CONFIG_VALUE_1": "0",
+        }
+        if extra_env:
+            env.update(extra_env)
+        p = subprocess.run(["git", "-C", self.dir, *args], env=env, input=data, capture_output=True, timeout=600)
+        if p.returncode not in ok:
+            raise Refused(f"git {args[0]}: {p.stderr.decode(errors='replace').strip()[-200:]}")
+        return p.stdout if data is not None else p.stdout.decode(errors="replace").strip()
+
+    def is_ancestor(self, anc: str, desc: str) -> bool:
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+        return subprocess.run(
+            ["git", "-C", self.dir, "merge-base", "--is-ancestor", anc, desc],
+            env=env,
+            capture_output=True,
+        ).returncode == 0
+
+    def fetch(self, extra_branches: set[str] | None = None) -> dict[str, str]:
+        """Fetch only managed bases, upstream targets, lander/* refs, and active PR heads."""
+        why = Refused("fetch failed")
+        for _ in range(2):
+            try:
+                marker = os.path.join(self.dir, "HEAD")  # written once, when the cache is made
+                if os.path.exists(marker) and time.time() - os.path.getmtime(marker) > CACHE_S:
+                    shutil.rmtree(self.dir)
+                    self._sig_cache.clear()
+                if not os.path.isdir(self.dir):
+                    os.makedirs(self.dir, exist_ok=True)
+                    self.git("init", "-q", "--bare")
+                raw_refs = self.git("ls-remote", "--heads", self.url)
+                heads: dict[str, str] = {}
+                for ln in raw_refs.splitlines():
+                    parts = ln.split()
+                    if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                        heads[parts[1][len("refs/heads/"):]] = parts[0]
+
+                want = set(extra_branches or ())
+                for b in heads:
+                    if self.managed_base(b) or self.is_upstream_base(b) or b.startswith(BRANCH_PREFIX):
+                        want.add(b)
+                refspecs = [f"+refs/heads/{b}:refs/heads/{b}" for b in sorted(want) if b in heads]
+                if refspecs:
+                    fetch_args = ["fetch", "-q"]
+                    if self.url.startswith(("http://", "https://")):
+                        fetch_args.append("--filter=blob:none")
+                    try:
+                        self.git(*fetch_args, self.url, *refspecs)
+                    except Refused:
+                        self.git("fetch", "-q", self.url, *refspecs)
+                return heads
+            except Refused as e:
+                why = e
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self._sig_cache.clear()
+        raise why
+
+    def default_branch(self) -> str:
+        if not self._default_branch:
+            info = self.client.api("GET", self.r)
+            self._default_branch = info.get("default_branch") or "main"
+        return self._default_branch
+
+    def managed_base(self, branch: str) -> bool:
+        if branch == self.default_branch():
+            return True
+        return any(fnmatch.fnmatch(branch, pat) for pat in self.cfg.release_branches)
+
+    def is_upstream_base(self, branch: str) -> bool:
+        return any(fnmatch.fnmatch(branch, pat) for pat in self.cfg.upstream_branches)
+
+    def is_protected_branch(self, branch: str) -> bool:
+        if self.managed_base(branch) or self.is_upstream_base(branch):
+            return True
+        return any(fnmatch.fnmatch(branch, pat) for pat in self.cfg.protected_branches)
+
+    def commit_sig(self, sha: str) -> tuple:
+        if sha in self._sig_cache:
+            return self._sig_cache[sha]
+        raw = self.git("cat-file", "commit", sha, data=b"")
+        top, body = raw.split(b"\n\n", 1)
+        top_norm = re.sub(rb"(?m)^(tree|parent|gpgsig\S*) .*\n(?: .*\n)*", b"", top + b"\n")
+        # --root ensures root commits get a real patch-id instead of empty diff.
+        diff0 = self.git("diff-tree", "-p", "-U0", "--root", "--no-color", sha, data=b"")
+        pid = self.git("patch-id", "--verbatim", data=diff0).decode().split()[0] if diff0.strip() else "EMPTY"
+        sig = (top_norm, body, pid)
+        self._sig_cache[sha] = sig
+        return sig
+
+    def _patch_ids(self, *cmd: str) -> set[bytes]:
+        ids = self.git("patch-id", "--verbatim", data=self.git(*cmd, data=b""))
+        return {line.split()[0] for line in ids.splitlines()}
+
+    def replay(self, head: str, base: str, ahead_heads: dict[str, str] | None = None):
+        """Deterministically replay commits of `head` onto `base`."""
+        if self.is_ancestor(base, head):
+            return head, []
+
+        start_from = base
+        if ahead_heads:
+            ancs = [orig for orig in ahead_heads if self.is_ancestor(orig, head)]
+            if ancs:
+                start_from = min(ancs, key=lambda a: int(self.git("rev-list", "--count", f"{a}..{head}")))
+
+        commits = self.git("rev-list", "--reverse", "--topo-order", f"{start_from}..{head}").splitlines()
+        if not commits:
+            return base, []
+
+        if start_from == base:
+            mb = self.git("merge-base", base, head, ok=(0, 1))
+            base_commits = self.git("rev-list", "--max-count=300", f"{mb}..{base}").splitlines() if mb else []
+            base_sigs = {self.commit_sig(c) for c in base_commits}
+            cherry_present = {
+                line.split()[1]
+                for line in self.git("cherry", base, head).splitlines()
+                if line.startswith("- ")
+            }
+            if cherry_present:  # cherry ignores whitespace, which can be the whole change
+                on_base = self._patch_ids("log", "-p", "--no-merges", f"{mb}..{base}")
+                cherry_present = {c for c in cherry_present if self._patch_ids("diff-tree", "-p", "--root", c) <= on_base}
+            commits = [
+                c for c in commits
+                if c not in cherry_present and self.commit_sig(c) not in base_sigs
+            ]
+            if not commits:
+                return base, []
+
+        new = base
+        for c in commits:
+            top, body = self.git("cat-file", "commit", c, data=b"").split(b"\n\n", 1)
+            parents = re.findall(rb"(?m)^parent (\w+)$", top)
+            if len(parents) != 1:
+                return None, ["a merge commit, which can't be replayed. Rebase instead of merging"]
+            old = parents[0].decode()
+            old_tree = self.git("rev-parse", old + "^{tree}")
+            c_tree = self.git("rev-parse", c + "^{tree}")
+            new_tree = self.git("rev-parse", new + "^{tree}")
+            out = self.git(
+                "merge-tree", "--write-tree", "--name-only", "--no-messages",
+                f"--merge-base={old}", new, c, ok=(0, 1),
+            ).splitlines()
+            if len(out) > 1:
+                return None, out[1:]
+            if out[0] == new_tree and c_tree != old_tree:
+                continue
+            top = re.sub(rb"(?m)^(tree|parent|gpgsig\S*) .*\n(?: .*\n)*", b"", top + b"\n")
+            new = self.git(
+                "hash-object", "-t", "commit", "-w", "--stdin",
+                data=f"tree {out[0]}\nparent {new}\n".encode() + top + b"\n" + body,
+            ).decode().strip()
+        return new, []
+
+    def should_preserve_commits(self, pr: dict, base: str, head: str) -> bool:
+        labels = {l["name"] for l in pr.get("labels") or []}
+        if "preserve-commits" in labels:
+            return True
+        if not self.cfg.internal_author_emails:
+            return False
+        emails = self.git("log", "--format=%ae", f"{base}..{head}", ok=(0, 1)).splitlines()
+        return any(e.strip() and not _author_matches(e, self.cfg.internal_author_emails) for e in emails)
+
+    def merge_preserve(self, head: str, base: str, pr: dict):
+        """Fast-forward if possible, else build a deterministic 2-parent merge commit."""
+        if self.is_ancestor(base, head):
+            return head, []
+        out = self.git(
+            "merge-tree", "--write-tree", "--name-only", "--no-messages", base, head, ok=(0, 1)
+        ).splitlines()
+        if not out:
+            raise Refused(f"merge-tree produced no tree for {base[:12]}..{head[:12]}")
+        if len(out) > 1:
+            return None, out[1:]
+        tree = out[0]
+        base_ct = int(self.git("show", "-s", "--format=%ct", base) or "0")
+        head_ct = int(self.git("show", "-s", "--format=%ct", head) or "0")
+        ts = f"{max(base_ct, head_ct)} +0000"
+        cname = self.cfg.committer_name
+        cemail = self.cfg.committer_email
+        if not cname or not cemail:
+            meta = self.git("show", "-s", "--format=%cn%n%ce", base).splitlines()
+            if not cname and len(meta) >= 1 and meta[0].strip():
+                cname = meta[0].strip()
+            if not cemail and len(meta) >= 2 and meta[1].strip():
+                cemail = meta[1].strip()
+        ident = {
+            "GIT_AUTHOR_NAME": cname or "maintainers",
+            "GIT_AUTHOR_EMAIL": cemail or "noreply@example.invalid",
+            "GIT_AUTHOR_DATE": ts,
+            "GIT_COMMITTER_NAME": cname or "maintainers",
+            "GIT_COMMITTER_EMAIL": cemail or "noreply@example.invalid",
+            "GIT_COMMITTER_DATE": ts,
+        }
+        msg = f"Merge PR #{pr['number']}"
+        merged = self.git("commit-tree", tree, "-p", base, "-p", head, "-m", msg, extra_env=ident)
+        return merged, []
+
+    def online_runner_labels(self) -> set[str] | None:
+        now = time.monotonic()
+        ts, cached = self._runner_cache
+        if ts and now - ts < RUNNER_CACHE_TTL_S:
+            return cached
+        try:
+            res = self.client.api("GET", f"{self.r}/actions/runners?visible=true")
+        except Refused:
+            # Non-owner write collaborators get HTTP 403 on repo runner list.
+            self._runner_cache = (now, None)
+            return None
+        runners = res if isinstance(res, list) else (res or {}).get("runners", [])
+        labels: set[str] = set()
+        for r in runners:
+            if r.get("status") in ("online", "idle", "active"):
+                for l in r.get("labels") or []:
+                    labels.add(l["name"] if isinstance(l, dict) else str(l))
+        self._runner_cache = (now, labels)
+        return labels
+
+    def _fetch_job_detail(self, job: dict) -> dict | None:
+        if "steps" in job:
+            return job
+        try:
+            detail = self.client.api("GET", f"{self.r}/actions/jobs/{job['id']}")
+            return detail if isinstance(detail, dict) else None
+        except Refused:
+            return None
+
+    def inspect_run(self, run: dict, workflow: str) -> dict:
+        raw_jobs = self.client.api("GET", f"{self.r}/actions/runs/{run['id']}/jobs")
+        jobs = raw_jobs if isinstance(raw_jobs, list) else (raw_jobs or {}).get("jobs", [])
+        real_jobs = [j for j in jobs if not is_wrapper_job(j)]
+        if not real_jobs:
+            st = run.get("status", "")
+            if st in ("waiting", "running", "queued", "in_progress"):
+                return {"state": "busy", "run": run, "jobs": [], "detail": "", "rerun_jobs": [], "waiting_missing": []}
+            # Empty real-job list on a finished run is never accepted as a pass.
+            return {"state": "cut", "run": run, "jobs": [], "detail": f"no real jobs ({st})", "rerun_jobs": [], "waiting_missing": []}
+
+        def fetch_log(jid):
+            try:
+                return self.client.api("GET", f"{self.r}/actions/jobs/{jid}/logs", raw=True)
+            except Refused:
+                return ""
+
+        kinds = []
+        rerun_jobs = []
+        fail_details = []
+        waiting_jobs = []
+        for j in real_jobs:
+            detailed = self._fetch_job_detail(j)
+            if detailed is None:
+                # Fail closed: wait for next pass rather than trusting summary status.
+                kinds.append(("busy", j, "job detail unavailable"))
+                continue
+            k, detail = classify_job(detailed, fetch_log, require_step_verdict=self.cfg.require_step_verdict)
+            kinds.append((k, detailed, detail))
+            if k == "cut":
+                rerun_jobs.append((detailed, detail))
+            elif k == "fail":
+                fail_details.append((detailed, detail))
+            elif k == "busy" and detailed.get("status") == "waiting":
+                waiting_jobs.append(detailed)
+
+        waiting_missing = []
+        if waiting_jobs:
+            online = self.online_runner_labels()
+            if online is not None:
+                for j in waiting_jobs:
+                    req_labels = j.get("runs_on") or []
+                    if isinstance(req_labels, str):
+                        req_labels = [req_labels]
+                    missing = [lbl for lbl in req_labels if lbl and lbl not in online]
+                    if missing:
+                        waiting_missing.extend(missing)
+
+        if any(k == "fail" for k, _, _ in kinds):
+            return {
+                "state": "fail", "run": run, "jobs": real_jobs,
+                "detail": "; ".join(d for _, d in fail_details[:2]),
+                "rerun_jobs": [], "waiting_missing": [],
+            }
+        if any(k == "busy" for k, _, _ in kinds):
+            return {
+                "state": "busy", "run": run, "jobs": real_jobs, "detail": "",
+                "rerun_jobs": [], "waiting_missing": sorted(set(waiting_missing)),
+            }
+        if rerun_jobs:
+            return {
+                "state": "cut", "run": run, "jobs": real_jobs,
+                "detail": rerun_jobs[0][1],
+                "rerun_jobs": [j for j, _ in rerun_jobs], "waiting_missing": [],
+            }
+        # Jobs of a called workflow can appear after the first ones finish.
+        state = "pass" if run.get("status") == "success" else "busy"
+        return {"state": state, "run": run, "jobs": real_jobs, "detail": "", "rerun_jobs": [], "waiting_missing": []}
+
+    def check_workflow(self, sha: str, workflow: str) -> dict:
+        """Always filters by head_sha to avoid scanning unfiltered run lists."""
+        res = self.client.api(
+            "GET", f"{self.r}/actions/runs?head_sha={sha}&workflow_id={workflow}&limit=50"
+        )
+        runs = (res or {}).get("workflow_runs") or []
+        if not runs:
+            return {"state": "none", "run": None, "jobs": [], "detail": "", "rerun_jobs": [], "waiting_missing": [], "workflow": workflow, "run_count": 0}
+        inspected = [self.inspect_run(r, workflow) for r in runs]
+        # Latest run is authoritative so an older pass cannot shadow a newer failure.
+        best = max(inspected, key=lambda x: x["run"]["id"])
+        best["run_count"] = len(runs)
+        best["workflow"] = workflow
+        return best
+
+    def check(self, sha: str) -> dict:
+        """Evaluate all configured workflows for sha."""
+        info = self._check_workflows(sha)
+        if info["state"] == "pass":
+            # A PR can edit its own workflow file, so a missing job must not pass.
+            ran = {j["name"] for r in info.get("all", [info]) for j in r["jobs"]}
+            missing = [name for name in self.cfg.required_jobs if name not in ran]
+            if missing:
+                info.update(state="fail", detail=f"required check {', '.join(missing)} didn't run")
+        return info
+
+    def _check_workflows(self, sha: str) -> dict:
+        if len(self.cfg.workflows) == 1:
+            return self.check_workflow(sha, self.cfg.workflows[0])
+        results = [self.check_workflow(sha, wf) for wf in self.cfg.workflows]
+        for r in results:
+            if r["state"] == "fail":
+                r["all"] = results
+                return r
+        for r in results:
+            if r["state"] == "cut":
+                r["all"] = results
+                return r
+        for r in results:
+            if r["state"] == "busy":
+                r["all"] = results
+                return r
+        for r in results:
+            if r["state"] == "none":
+                r["all"] = results
+                return r
+        results[0]["all"] = results
+        return results[0]
+
+    def start(self, ref_key: str, sha: str, info: dict, heads: dict[str, str], dispatch_cooldown_s: float = 15.0) -> str | None:
+        ref = f"{BRANCH_PREFIX}{ref_key}"
+        wf = info.get("workflow") or self.cfg.workflow
+        state, run = info["state"], info["run"]
+        now = time.monotonic()
+
+        if state == "none" and heads.get(ref) == sha:
+            if now - self._dispatched.get((ref, sha, wf), 0.0) < dispatch_cooldown_s:
+                return None
+
+        if state == "cut" and run and heads.get(ref) == sha:
+            rerun_jobs = info.get("rerun_jobs") or []
+            if rerun_jobs:
+                for j in rerun_jobs:
+                    if j.get("attempt", 1) >= TRIES:
+                        return f"job {j.get('name', j['id'])} was cut off {TRIES} times: {run['html_url']}"
+                fell_back = False
+                for j in rerun_jobs:
+                    try:
+                        self.client.api("POST", f"{self.r}/actions/jobs/{j['id']}/rerun")
+                    except Refused:
+                        fell_back = True
+                        break
+                if not fell_back:
+                    return None
+                if info.get("run_count", 1) >= TRIES:
+                    return f"the check was cut off {TRIES} times: {run['html_url']}"
+            else:
+                return f"its check ran no jobs: {run['html_url']}"
+
+        if heads.get(ref) != sha:
+            if ref in heads:
+                old = self.check(heads[ref])
+                if old["state"] == "busy" and old["run"]:
+                    try:
+                        self.client.api("POST", f"{self.r}/actions/runs/{old['run']['id']}/cancel")
+                    except Refused:
+                        pass
+            self.git("push", "-q", "--force", self.url, f"{sha}:refs/heads/{ref}")
+            heads[ref] = sha
+        try:
+            self.client.api("POST", f"{self.r}/actions/workflows/{wf}/dispatches", {"ref": ref})
+        except Refused as e:
+            if "workflow not found" not in str(e):
+                raise
+            return f"it has no {wf} workflow, so nothing can check it"
+        self._dispatched = {k: t for k, t in self._dispatched.items() if now - t < dispatch_cooldown_s}
+        self._dispatched[(ref, sha, wf)] = now
+        return None
+
+    def say(self, pr: dict, text: str, state: str = "pending", sha: str | None = None, run: dict | None = None):
+        target_sha = sha or pr["sha"]
+        desc = text[:250]
+        if sha or not pr["said"] or (pr["said"][-1]["description"], pr["said"][-1]["status"]) != (desc, state):
+            st = self.client.api(
+                "POST",
+                f"{self.r}/statuses/{target_sha}",
+                {"context": "landing", "state": state, "description": desc, "target_url": run["html_url"] if run else ""},
+            )
+            if not sha or sha == pr["sha"]:
+                pr["said"].append(st)
+            print(f"{self.name} #{pr['number']}: {desc}", flush=True)
+
+    def _open_dependencies(self, pr_num: int) -> list[str]:
+        deps = self.client.pages(f"{self.r}/issues/{pr_num}/dependencies")
+        blockers = []
+        for d in deps:
+            if d.get("state") == "open":
+                repo_full = (d.get("repository") or {}).get("full_name") or self.name
+                blockers.append(f"{repo_full}#{d.get('number')}")
+        return blockers
+
+    def _wake_blocked_repos(self, pr_num: int) -> None:
+        if not self._on_wake:
+            return
+        try:
+            blocked = self.client.pages(f"{self.r}/issues/{pr_num}/blocks")
+        except Refused:
+            return
+        for b in blocked:
+            repo_full = (b.get("repository") or {}).get("full_name")
+            if repo_full:
+                self._on_wake(repo_full)
+
+    def _has_stacked_prs(self, pr: dict, open_prs: list[dict] | None) -> bool:
+        head_ref = pr["head"]["ref"]
+        return any(
+            other["number"] != pr["number"]
+            and other["base"]["ref"] == head_ref
+            and other["head"]["repo_id"] == other["base"]["repo_id"]
+            for other in (open_prs or [])
+        )
+
+    def _delete_head_branch(self, head_ref: str, expected_sha: str) -> None:
+        ref = f"refs/heads/{head_ref}"
+        self.git("push", "-q", f"--force-with-lease={ref}:{expected_sha}", self.url, f":{ref}", ok=(0, 1))
+
+    def _retarget_orphaned_stacked_prs(self, open_prs: list[dict], heads: dict[str, str]) -> bool:
+        """Recover stacked PRs whose parent merged before a crash prevented retargeting."""
+        orphans = [
+            p for p in open_prs
+            if p["head"]["repo_id"] == p["base"]["repo_id"]
+            and not self.managed_base(p["base"]["ref"])
+            and not self.is_upstream_base(p["base"]["ref"])
+        ]
+        if not orphans:
+            return False
+        closed = self.client.api("GET", f"{self.r}/pulls?state=closed&sort=recentupdate&limit=50") or []
+        merged_by_head = {}
+        for p in closed:
+            if p.get("merged") and (p.get("head") or {}).get("ref") and self.managed_base((p.get("base") or {}).get("ref", "")):
+                merged_by_head.setdefault(p["head"]["ref"], p)
+        recovered = False
+        for other in orphans:
+            parent = merged_by_head.get(other["base"]["ref"])
+            if not parent:
+                continue
+            old_base = other["base"]["ref"]
+            new_base = parent["base"]["ref"]
+            self.client.api("PATCH", f"{self.r}/pulls/{other['number']}", {"base": new_base})
+            other["base"]["ref"] = new_base
+            print(f"{self.name} #{other['number']}: retargeted base from {old_base} to {new_base}", flush=True)
+            # A tip that is not on the base yet was pushed after the parent landed.
+            landed = old_base in heads and new_base in heads and self.is_ancestor(heads[old_base], heads[new_base])
+            if self.cfg.delete_branch_after_merge and landed and not self.is_protected_branch(old_base):
+                self._delete_head_branch(old_base, heads[old_base])
+                heads.pop(old_base, None)
+            recovered = True
+        return recovered
+
+    def _retarget_stacked_prs(self, merged_pr: dict, open_prs: list[dict]) -> None:
+        head_ref = merged_pr["head"]["ref"]
+        new_base = merged_pr["base"]["ref"]
+        for other in open_prs:
+            if other["number"] == merged_pr["number"]:
+                continue
+            if other["base"]["ref"] == head_ref and other["head"]["repo_id"] == other["base"]["repo_id"]:
+                self.client.api("PATCH", f"{self.r}/pulls/{other['number']}", {"base": new_base})
+                other["base"]["ref"] = new_base
+                print(f"{self.name} #{other['number']}: retargeted base from {head_ref} to {new_base}", flush=True)
+
+    def _put_back_in_draft(self, pr: dict):
+        title = pr.get("title", "")
+        if not WIP_RE.match(title):
+            self.client.api("PATCH", f"{self.r}/pulls/{pr['number']}", {"title": f"WIP: {title}"})
+            pr["title"] = f"WIP: {title}"
+            pr["draft"] = True
+
+    def check_late_pushes(self, open_prs: list[dict], heads: dict[str, str]):
+        open_heads = {p["head"]["ref"] for p in open_prs}
+        candidates = [
+            b for b in heads
+            if not self.is_protected_branch(b) and not b.startswith(BRANCH_PREFIX) and b not in open_heads
+        ]
+        if not candidates:
+            return False
+
+        closed = self.client.api("GET", f"{self.r}/pulls?state=closed&sort=recentupdate&limit=50") or []
+        now = time.time()
+        opened = False
+        for b in candidates:
+            b_sha = heads[b]
+            match = None
+            for p in closed:
+                if not p.get("merged") or p["head"]["ref"] != b:
+                    continue
+                if not self.managed_base(p["base"]["ref"]) or p["base"]["ref"] not in heads:
+                    continue
+                if now - _parse_iso(p.get("merged_at")) > self.cfg.late_push_window_s:
+                    continue
+                match = p
+                break
+            if not match:
+                continue
+
+            base_ref = match["base"]["ref"]
+            base_sha = heads[base_ref]
+            self.git("fetch", "-q", self.url, f"+refs/heads/{b}:refs/heads/{b}")
+            if self.is_ancestor(b_sha, base_sha):
+                continue
+
+            merge_sha = match.get("merge_commit_sha") or ""
+            orig_head = (match.get("head") or {}).get("sha") or ""
+            related = False
+            if merge_sha and self.is_ancestor(merge_sha, b_sha):
+                related = True
+            elif orig_head and self.is_ancestor(orig_head, b_sha):
+                related = True
+            else:
+                mb = self.git("merge-base", base_sha, b_sha, ok=(0, 1))
+                b_commits = self.git("rev-list", "--max-count=50", f"{mb}..{b_sha}").splitlines() if mb else []
+                base_commits = self.git("rev-list", "--max-count=100", f"{mb}..{base_sha}").splitlines() if mb else []
+                if b_commits and base_commits:
+                    base_sigs = {self.commit_sig(c) for c in base_commits}
+                    related = any(self.commit_sig(c) in base_sigs for c in b_commits)
+            if not related:
+                continue
+
+            new_sha, _ = self.replay(b_sha, base_sha)
+            if new_sha == base_sha:
+                continue
+
+            title = f"{match['title']} (late push after #{match['number']})"
+            if self.cfg.review_first and not WIP_RE.match(title):
+                title = f"WIP: {title}"
+            self.client.api(
+                "POST",
+                f"{self.r}/pulls",
+                {
+                    "head": b,
+                    "base": base_ref,
+                    "title": title,
+                    "body": f"Opened automatically for commits pushed to `{b}` after #{match['number']} landed.",
+                },
+            )
+            print(f"{self.name}: opened follow-up PR for late push on {b} (after #{match['number']})", flush=True)
+            opened = True
+        return opened
+
+    def _open_prs_for(self, prs: list[dict], heads: dict[str, str], base_ref: str):
+        """Yield (pr, labels) for PRs into base_ref that are out of draft."""
+        for pr in sorted(prs, key=lambda p: p["number"]):
+            if pr["base"]["ref"] != base_ref:
+                continue
+            if pr["head"]["repo_id"] != pr["base"]["repo_id"] or pr["head"]["ref"] not in heads:
+                continue
+            pr["sha"] = heads[pr["head"]["ref"]]
+            pr["said"] = sorted(
+                (s for s in self.client.pages(f"{self.r}/commits/{pr['sha']}/statuses") if s["context"] == "landing"),
+                key=lambda s: s["id"],
+            )
+            # A ready commit we never saw as a draft was pushed after the review.
+            if self.cfg.review_first and not pr["draft"] and not pr["said"]:
+                self._put_back_in_draft(pr)
+            if pr["draft"]:
+                self.say(pr, "draft", "warning")
+                self._cancel_line_if_busy(f"{BRANCH_PREFIX}{pr['number']}", heads)
+                continue
+            yield pr, {l["name"] for l in pr.get("labels") or []}
+
+    def _blocked(self, pr: dict) -> bool:
+        # A failure stands until a new push, or until hold is added and removed.
+        if pr["said"] and pr["said"][-1]["status"] in ("failure", "error"):
+            return True
+        try:
+            blockers = self._open_dependencies(pr["number"])
+        except Refused:
+            self.say(pr, "can't read what this waits on. Trying again")
+            return True
+        if blockers:
+            self.say(pr, f"waiting on {', '.join(blockers[:3])}", "warning")
+            return True
+        return False
+
+    def _partition_prs(self, prs: list[dict], heads: dict[str, str], base_ref: str):
+        in_line, held = [], []
+        for pr, labels in self._open_prs_for(prs, heads, base_ref):
+            if "hold" in labels:
+                held.append(pr)
+                continue
+            if self._blocked(pr):
+                continue
+            is_landing = bool(pr["said"] and pr["said"][-1]["description"].startswith("passed, landing"))
+
+            if not pr["said"] or pr["said"][-1]["status"] == "warning":
+                pr["retry"] = bool(pr["said"]) and pr["said"][-1]["description"].startswith("held; ")
+                self.say(pr, "in line")
+
+            joined = ""
+            for s in reversed(pr["said"]):
+                if s["status"] == "warning":
+                    break
+                joined = s["created_at"]
+            in_line.append((not is_landing, "first" not in labels, joined, pr["number"], pr))
+
+        return [x[4] for x in sorted(in_line, key=lambda x: x[:4])], held
+
+    def _check_held(self, pr: dict, tip: str, base_ref: str, heads: dict[str, str]):
+        new, files = self.replay(pr["sha"], tip)
+        if not new:
+            self.say(pr, f"held; conflicts with {base_ref} in {', '.join(files[:3])}", "warning")
+            return
+        if new == tip:
+            self.say(pr, f"held; everything in it is already on {base_ref}", "warning")
+            return
+        info = self.check(new)
+        state, run = info["state"], info["run"]
+        if state in ("none", "cut"):
+            if why := self.start(str(pr["number"]), new, info, heads):
+                self.say(pr, f"held; {why}", "warning", run=run)
+                return
+            state = "busy"
+        if state == "pass":
+            self.say(pr, f"held (passes on {base_ref}). Remove hold to land", "warning", run=run)
+        elif state == "fail":
+            self.say(pr, f"held; {info['detail']}", "warning", run=run)
+        elif info["waiting_missing"]:
+            self.say(pr, f"held; waiting: no online runner for {', '.join(info['waiting_missing'])}", "warning", run=run)
+        else:
+            self.say(pr, f"held; being checked on {base_ref}", "warning", run=run)
+
+    def _step_base(self, base_ref: str, prs: list[dict], heads: dict[str, str]) -> bool:
+        tip = base = heads[base_ref]
+        base_key = "main" if base_ref == self.default_branch() else f"base-{base_ref.replace('/', '_')}"
+        base_info = self.check(tip)
+        if base_info["state"] in ("none", "cut"):
+            if self.start(base_key, tip, base_info, heads):
+                base_info["state"] = "unknown"
+
+        line, held = self._partition_prs(prs, heads, base_ref)
+        for hpr in held:
+            self._check_held(hpr, tip, base_ref, heads)
+
+        ahead: list[dict] = []
+        ahead_heads: dict[str, str] = {}
+        active_checks = 0
+        for pr in line:
+            if active_checks >= self.cfg.max_spec:
+                behind_txt = f"#{ahead[-1]['number']}" if ahead else base_ref
+                self.say(pr, f"waiting in line behind {behind_txt} (limit {self.cfg.max_spec} active)")
+                continue
+
+            behind = f"#{ahead[-1]['number']}" if ahead else ""
+            if self.is_ancestor(pr["sha"], tip):
+                print(f"{self.name} #{pr['number']}: {base_ref} already has it, marking it merged", flush=True)
+                del_branch = self.cfg.delete_branch_after_merge and not self.is_protected_branch(pr["head"]["ref"])
+                has_stacked = self._has_stacked_prs(pr, prs)
+                self.merge(pr, {"Do": "manually-merged", "MergeCommitID": pr["sha"]}, delete_branch=del_branch and not has_stacked)
+                if has_stacked:
+                    self._retarget_stacked_prs(pr, prs)
+                    if del_branch:
+                        self._delete_head_branch(pr["head"]["ref"], pr["sha"])
+                self._wake_blocked_repos(pr["number"])
+                return True
+
+            if self.should_preserve_commits(pr, tip, pr["sha"]):
+                new, files = self.merge_preserve(pr["sha"], base, pr)
+            else:
+                new, files = self.replay(pr["sha"], base, ahead_heads=ahead_heads)
+            if not new:
+                what = f"conflicts with {behind or base_ref} in {', '.join(files[:3])}"
+                if ahead:
+                    self.say(pr, f"{what}. Waiting to see if {behind} lands")
+                else:
+                    self.say(pr, f"{what}. Rebase on {base_ref} and push", "failure")
+                continue
+
+            if new == base:
+                if ahead:
+                    self.say(pr, f"everything in it is already in {behind}")
+                else:
+                    self.say(pr, f"everything in it is already on {base_ref}", "failure")
+                continue
+
+            info = self.check(new)
+            state, run = info["state"], info["run"]
+            if state in ("none", "cut"):
+                try:
+                    why = self.start(str(pr["number"]), new, info, heads)
+                except Refused as e:
+                    self.say(pr, f"couldn't start its check: {e}. Trying again", run=run)
+                    continue
+                if why:
+                    if not ahead and base_info["state"] == "pass":
+                        self.say(pr, f"{why}. It passes on {base_ref} without this change", "failure", run=run)
+                    else:
+                        self.say(pr, why, "error", run=run)
+                    continue
+                state = "busy"
+
+            if state == "fail" and pr.get("retry") and run:
+                try:
+                    self.client.api("POST", f"{self.r}/actions/runs/{run['id']}/rerun")
+                    state = "busy"
+                except Refused:
+                    pass
+
+            if state == "fail":
+                what = info["detail"] or "the check failed"
+                if ahead:
+                    self.say(pr, f"{what}, on top of {behind}. Waiting to see if {behind} lands", run=run)
+                elif base_info["state"] == "pass":
+                    self.say(pr, f"{what}. It passes on {base_ref} without this change", "failure", run=run)
+                elif base_info["state"] == "fail":
+                    self.say(pr, f"{base_ref} is broken. Not this change's fault", run=run)
+                elif base_info["state"] == "unknown":
+                    self.say(pr, what, "failure", run=run)
+                else:
+                    self.say(pr, f"{what}. Checking {base_ref} to see whose fault it is", run=run)
+                continue
+
+            if state == "pass" and not ahead:
+                try:
+                    return self.land(pr, new, run, prs)
+                except Refused as e:
+                    self.say(pr, f"couldn't land it: {e}. Trying again", run=run)
+                    continue
+
+            if state == "busy" and self._never_started(info):
+                self.say(pr, "no runner has picked this up. Others no longer wait for it", run=run)
+                continue
+
+            if state == "pass":
+                self.say(pr, f"passed, waiting behind {behind}", run=run)
+            elif info["waiting_missing"]:
+                self.say(pr, f"waiting: no online runner for {', '.join(info['waiting_missing'])}", run=run)
+            else:
+                self.say(pr, f"being checked on top of {behind or base_ref}", run=run)
+
+            ahead_heads[pr["sha"]] = new
+            base = new
+            ahead.append(pr)
+            active_checks += 1
+        return False
+
+    def _never_started(self, info: dict) -> bool:
+        run = info["run"] or {}
+        made = _parse_iso(run.get("created"))
+        return run.get("status") == "waiting" and bool(made) and time.time() - made > NO_RUNNER_S
+
+    def _cancel_line_if_busy(self, ref: str, heads: dict[str, str]):
+        sha = heads.get(ref)
+        if not sha:
+            return
+        old = self.check(sha)
+        if old["state"] == "busy" and old["run"]:
+            try:
+                self.client.api("POST", f"{self.r}/actions/runs/{old['run']['id']}/cancel")
+            except Refused:
+                pass
+
+    def _step_upstream(self, base_ref: str, prs: list[dict], heads: dict[str, str]) -> bool:
+        """Checked-publish for upstream/* branches: test PR head as-is, then force-update upstream/*."""
+        changed = False
+        owner = None
+        for pr, labels in self._open_prs_for(prs, heads, base_ref):
+            if "hold" in labels:
+                self.say(pr, f"held; remove hold to publish to {base_ref}", "warning")
+                continue
+            if self._blocked(pr):
+                continue
+            if owner:
+                self.say(pr, f"waiting: #{owner} publishes to {base_ref}")
+                continue
+            owner = pr["number"]
+            if heads.get(base_ref) == pr["sha"]:
+                self.say(pr, f"published {pr['sha'][:8]} to {base_ref}", "success")
+                continue
+
+            info = self.check(pr["sha"])
+            state, run = info["state"], info["run"]
+            if state in ("none", "cut"):
+                if why := self.start(str(pr["number"]), pr["sha"], info, heads):
+                    self.say(pr, why, "failure", run=run)
+                    continue
+                state = "busy"
+            if state == "fail":
+                self.say(pr, info["detail"] or "the check failed", "failure", run=run)
+                continue
+            if state == "pass":
+                cur_pr = self.client.api("GET", f"{self.r}/pulls/{pr['number']}")
+                if not cur_pr or cur_pr.get("state") != "open" or (cur_pr.get("head") or {}).get("sha") != pr["sha"]:
+                    continue
+                cur_labels = {l["name"] for l in cur_pr.get("labels") or []}
+                if cur_pr.get("draft") or "hold" in cur_labels:
+                    continue
+                if self._open_dependencies(pr["number"]):
+                    continue
+                lease = f"--force-with-lease=refs/heads/{base_ref}:{heads.get(base_ref, '')}"
+                self.git("push", "-q", lease, self.url, f"{pr['sha']}:refs/heads/{base_ref}")
+                heads[base_ref] = pr["sha"]
+                self.say(pr, f"published {pr['sha'][:8]} to {base_ref}", "success", run=run)
+                changed = True
+                continue
+            if info["waiting_missing"]:
+                self.say(pr, f"waiting: no online runner for {', '.join(info['waiting_missing'])}", run=run)
+            else:
+                self.say(pr, f"being checked for {base_ref}", run=run)
+        return changed
+
+    def step(self) -> bool:
+        with self._lock:
+            prs = self.client.pages(f"{self.r}/pulls?state=open")
+            pr_branches = {
+                p["head"]["ref"] for p in prs
+                if p["head"]["repo_id"] == p["base"]["repo_id"]
+            } | {p["base"]["ref"] for p in prs}
+            heads = self.fetch(extra_branches=pr_branches)
+            self._retarget_orphaned_stacked_prs(prs, heads)
+            if self.check_late_pushes(prs, heads):
+                prs = self.client.pages(f"{self.r}/pulls?state=open")
+                pr_branches = {
+                    p["head"]["ref"] for p in prs
+                    if p["head"]["repo_id"] == p["base"]["repo_id"]
+                } | {p["base"]["ref"] for p in prs}
+                heads = self.fetch(extra_branches=pr_branches)
+
+            open_nums = {p["number"] for p in prs}
+            prefix_re = re.compile(rf"^{re.escape(BRANCH_PREFIX)}(\d+)$")
+            stale_refs = [
+                b for b in heads
+                if (m := prefix_re.fullmatch(b)) and int(m.group(1)) not in open_nums
+            ]
+            for b in stale_refs:
+                self._cancel_line_if_busy(b, heads)
+            if gone := [f":refs/heads/{b}" for b in stale_refs]:
+                self.git("push", "-q", self.url, *gone)
+                for b in stale_refs:
+                    heads.pop(b, None)
+
+            bases = [b for b in sorted(heads) if self.managed_base(b)]
+            db = self.default_branch()
+            if db in bases:
+                bases.remove(db)
+                bases.insert(0, db)
+
+            landed_any = False
+            for base_ref in bases:
+                if self._step_base(base_ref, prs, heads):
+                    landed_any = True
+
+            upstream_targets = sorted({
+                p["base"]["ref"] for p in prs
+                if self.is_upstream_base(p["base"]["ref"])
+            })
+            for uref in upstream_targets:
+                if self._step_upstream(uref, prs, heads):
+                    landed_any = True
+            return landed_any
+
+    def land(self, pr: dict, new: str, run: dict | None, open_prs: list[dict] | None = None) -> bool:
+        head_branch = pr["head"]["ref"]
+        protected = self.is_protected_branch(head_branch)
+        if protected and pr["sha"] != new:
+            self.say(pr, f"refusing to force-push protected branch {head_branch}", "error", run=run)
+            return False
+
+        cur = self.client.api("GET", f"{self.r}/pulls/{pr['number']}")
+        held = "hold" in {l["name"] for l in cur.get("labels") or []}
+        if held or cur.get("draft") or cur.get("state") != "open" or cur["base"]["ref"] != pr["base"]["ref"]:
+            return False
+
+        # Post success before merge so required "landing" status check authorizes it.
+        self.say(pr, "passed, landing", "success", sha=new, run=run)
+        ref = f"refs/heads/{head_branch}"
+        if pr["sha"] != new:
+            self.git("push", "-q", f"--force-with-lease={ref}:{pr['sha']}", self.url, f"{new}:{ref}")
+        else:
+            known = self.git("ls-remote", self.url, f"refs/pull/{pr['number']}/head")[:40]
+            if known and known != new:
+                if protected:
+                    self.say(pr, f"refusing to force-push protected branch {head_branch}", "error", run=run)
+                    return False
+                print(f"{self.name} #{pr['number']}: forge missed last push to branch, repeating it", flush=True)
+                self.git("fetch", "-q", self.url, known)
+                for a, b in ((new, known), (known, new)):
+                    self.git("push", "-q", f"--force-with-lease={ref}:{a}", self.url, f"{b}:{ref}")
+
+        del_branch = self.cfg.delete_branch_after_merge and not protected
+        has_stacked = self._has_stacked_prs(pr, open_prs)
+        self.merge(pr, {"Do": "fast-forward-only", "head_commit_id": new}, delete_branch=del_branch and not has_stacked)
+        if has_stacked and open_prs:
+            self._retarget_stacked_prs(pr, open_prs)
+            if del_branch:
+                self._delete_head_branch(head_branch, new)
+        self.say(pr, "landed", "success", sha=new, run=run)
+        self._wake_blocked_repos(pr["number"])
+        return True
+
+    def merge(self, pr: dict, how: dict, *, delete_branch: bool = True):
+        why = Refused("merge failed")
+        expected_sha = how.get("head_commit_id") or how.get("MergeCommitID")
+        for attempt in range(40):
+            try:
+                return self.client.api(
+                    "POST",
+                    f"{self.r}/pulls/{pr['number']}/merge",
+                    {**how, "delete_branch_after_merge": delete_branch},
+                )
+            except Refused as e:
+                why = e
+                if attempt > 0 and attempt % 4 == 0:
+                    try:
+                        cur = self.client.api("GET", f"{self.r}/pulls/{pr['number']}")
+                    except Refused:
+                        cur = None
+                    if cur:
+                        if cur.get("merged"):
+                            return cur
+                        if cur.get("state") != "open":
+                            raise Refused(f"PR #{pr['number']} closed without merging") from None
+                        if expected_sha and (cur.get("head") or {}).get("sha") not in (None, expected_sha, pr.get("sha")):
+                            raise Refused(f"PR #{pr['number']} moved during merge") from None
+                time.sleep(0.25)
+        raise why
+
+
+class Scheduler:
+    """Webhook-driven per-repo coalescing worker pool with fallback sweep."""
+
+    def __init__(self, repos: dict[str, Repo], poll_s: float = 60.0, workers: int = 8, webhook_secret: str = ""):
+        self.repos = repos
+        self.poll_s = poll_s
+        self.webhook_secret = webhook_secret
+        self._dirty: set[str] = set(repos)
+        self._cond = threading.Condition()
+        self._stop = False
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        self._in_flight: set[str] = set()
+
+    def wake(self, repo_name: str):
+        with self._cond:
+            if repo_name in self.repos:
+                self._dirty.add(repo_name)
+                self._cond.notify_all()
+
+    def stop(self):
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        self._pool.shutdown(wait=False)
+
+    def _run_repo(self, name: str):
+        try:
+            r = self.repos[name]
+            while r.step():
+                pass
+        except (Refused, OSError, subprocess.TimeoutExpired) as e:
+            print(f"{name}: {e}. Trying again", flush=True)
+        except Exception:  # the pool would discard it silently
+            traceback.print_exc()
+        finally:
+            with self._cond:
+                self._in_flight.discard(name)
+                self._cond.notify_all()
+
+    def run_forever(self):
+        last_poll = time.monotonic()
+        while not self._stop:
+            with self._cond:
+                now = time.monotonic()
+                if now - last_poll >= self.poll_s:
+                    self._dirty.update(self.repos)
+                    last_poll = now
+                ready = [n for n in list(self._dirty) if n not in self._in_flight]
+                for n in ready:
+                    self._dirty.discard(n)
+                    self._in_flight.add(n)
+                    self._pool.submit(self._run_repo, n)
+                if not ready:
+                    self._cond.wait(timeout=min(1.0, max(0.05, self.poll_s - (time.monotonic() - last_poll))))
+
+    def make_webhook_handler(self):
+        sched = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok\n")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                if sched.webhook_secret:
+                    sig = self.headers.get("X-Forgejo-Signature") or self.headers.get("X-Gitea-Signature") or ""
+                    want = hmac.new(sched.webhook_secret.encode(), body, hashlib.sha256).hexdigest()
+                    if not hmac.compare_digest(sig, want):
+                        self.send_response(403)
+                        self.end_headers()
+                        return
+                try:
+                    event = self.headers.get("X-Forgejo-Event") or self.headers.get("X-Gitea-Event") or ""
+                    if event and event not in HANDLED_EVENTS:
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    ev = json.loads(body)
+                    if event == "push" and str(ev.get("ref", "")).startswith(f"refs/heads/{BRANCH_PREFIX}"):
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    repo = (ev.get("repository") or (ev.get("run") or {}).get("repository") or {}).get("full_name", "")
+                    if repo:
+                        sched.wake(repo)
+                except ValueError:
+                    pass
+                self.send_response(202)
+                self.end_headers()
+
+        return Handler
+
+
+def load_configs(path: str) -> tuple[dict, list[RepoConfig]]:
+    with open(path, "rb") as f:
+        raw = tomllib.load(f) if path.endswith(".toml") else json.load(f)
+    repos = []
+    for entry in raw.get("repos") or []:
+        repos.append(RepoConfig(**entry))
+    return raw, repos
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[0] == "--config":
+        raw, cfgs = load_configs(argv[1])
+        forge_url = os.environ.get("FORGE") or raw.get("forge_url", "")
+        token = os.environ.get("TOKEN") or os.environ.get("LANDER_TOKEN", "")
+        cache_dir = os.environ.get("CACHE") or raw.get("cache_dir", os.path.expanduser("~/.cache/lander"))
+        port = int(os.environ.get("PORT") or raw.get("port", 8080))
+        secret = os.environ.get("WEBHOOK_SECRET") or raw.get("webhook_secret", "")
+        poll_s = float(raw.get("poll_s", 60.0))
+        workers = int(raw.get("workers", 8))
+    elif argv:
+        forge_url = os.environ["FORGE"]
+        token = os.environ["TOKEN"]
+        cache_dir = os.environ.get("CACHE", os.path.expanduser("~/.cache/lander"))
+        port = int(os.environ.get("PORT", "0"))
+        secret = os.environ.get("WEBHOOK_SECRET", "")
+        poll_s = float(os.environ.get("POLL_S", "2.0"))
+        workers = 8
+        wf = os.environ.get("WORKFLOW", "check.yml")
+        cfgs = [RepoConfig(n, workflow=wf) for n in argv]
+    else:
+        print("usage: lander --config <config.toml|json> | lander <owner/repo>...", file=sys.stderr)
+        return 2
+
+    os.makedirs(cache_dir, exist_ok=True)
+    client = ForgeClient(forge_url, token)
+    repos: dict[str, Repo] = {}
+    sched = Scheduler(repos, poll_s=poll_s, workers=workers, webhook_secret=secret)
+    for c in cfgs:
+        repos[c.name] = Repo(c, client, cache_dir, on_wake=sched.wake)
+        sched.wake(c.name)
+
+    if port > 0:
+        server = http.server.ThreadingHTTPServer(("0.0.0.0", port), sched.make_webhook_handler())
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        sched.run_forever()
+    except KeyboardInterrupt:
+        sched.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

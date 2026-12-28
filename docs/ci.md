@@ -31,7 +31,7 @@ If `ci.toml` is absent and `ci/check` exists, `ci` runs `ci/check` with default 
 
 ## Commands
 
-- `ci [check] [target]` — run the project's check in an isolated box (Linux/macOS/Windows)
+- `ci [check [target]]` — run the project's check in an isolated box (Linux/macOS/Windows)
 - `ci deploy [target]` — run `[hooks].deploy`
 - `ci pr <n> [target]` — fetch `lander/<n>` and run the check on that commit
 - `ci release build|verify|publish [target]` — run the matching `[release]` hook against `$CI_DIST`
