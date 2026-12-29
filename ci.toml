@@ -1,10 +1,11 @@
 image = "ci/Containerfile"
+inputs = ["releaser/go.mod", "releaser/go.sum"]
 timeout = 600
 cpus = "2"
 memory = "4g"
 
 [hooks]
-check = "python3 -m unittest discover -s tests -p 'test_*.py'"
+check = "ci/check"
 
 # The lander and the private-name check only run on Linux.
 [targets.macos]
