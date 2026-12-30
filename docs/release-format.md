@@ -6,7 +6,7 @@ TUF leaves these choices to us:
 
 | Choice | Ours |
 |---|---|
-| Metadata on GitHub | `https://<owner>.github.io/<project>/tuf/` |
+| Metadata on GitHub | `https://github.com/<owner>/<project>/releases/latest/download/` |
 | Files on GitHub | `https://github.com/<owner>/<project>/releases/download/` |
 | In a package repository | Both under its address, with the metadata in `tuf/` |
 | Target names | `<version>/<file>`, such as `v1.2.3/tool-linux-amd64.tar.gz` |

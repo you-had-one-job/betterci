@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,8 +24,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// forge stands in for a package repository, or for GitHub: release pages, a
-// branch, and the site that is built from it.
+// forge stands in for a package repository, or for GitHub and its release pages.
 type forge struct {
 	*httptest.Server
 	sync.Mutex
@@ -33,8 +33,7 @@ type forge struct {
 	next          int
 	dirs          map[string][]stored // versions, and the metadata
 	releases      []string            // tags; a release's number is its place here
-	branch, on    bool                // gh-pages exists; Pages is on
-	site          []stored
+	latest        string
 	writes, dieAt int // the write that kills the job, before or after it happens
 	dieAfter      bool
 }
@@ -47,7 +46,7 @@ type stored struct {
 const project = "/me/tool"
 
 func newForge(t *testing.T, kind string, private bool) *forge {
-	f := &forge{kind: kind, private: private, dirs: map[string][]stored{}, on: true}
+	f := &forge{kind: kind, private: private, dirs: map[string][]stored{}}
 	f.Server = httptest.NewServer(f)
 	t.Cleanup(f.Close)
 	return f
@@ -111,13 +110,8 @@ func (f *forge) answer(r *http.Request, login bool, body []byte) (int, any) {
 		f.add(dir, name, body)
 		return 201, nil
 	}
-	if rest, ok := strings.CutPrefix(path, "/site/"); ok {
-		for _, s := range f.site {
-			if metadataDir+"/"+s.name == rest {
-				return 200, *s.data
-			}
-		}
-		return 404, nil
+	if name, ok := strings.CutPrefix(path, project+"/releases/latest/download/"); ok {
+		path = project + "/releases/download/" + f.latest + "/" + name
 	}
 	if rest, ok := strings.CutPrefix(path, project+"/releases/download/"); ok {
 		dir, name, _ := strings.Cut(rest, "/")
@@ -144,16 +138,18 @@ func (f *forge) answer(r *http.Request, login bool, body []byte) (int, any) {
 
 func (f *forge) github(r *http.Request, path string, body []byte) (int, any) {
 	var in struct {
-		Tag     string `json:"tag_name"`
-		SHA     string
-		Branch  string
-		Content []byte
+		Tag    string `json:"tag_name"`
+		Latest string `json:"make_latest"`
 	}
 	if r.Header.Get("Content-Type") != "application/octet-stream" {
 		json.Unmarshal(body, &in)
 	}
 	release := func(tag string) any {
-		return map[string]any{"id": slices.Index(f.releases, tag), "upload_url": f.URL + "/api/repos" + project + "/upload/" + tag + "{?name,label}"}
+		assets := []map[string]any{}
+		for _, s := range f.dirs[tag] {
+			assets = append(assets, map[string]any{"name": s.name})
+		}
+		return map[string]any{"id": slices.Index(f.releases, tag), "tag_name": tag, "assets": assets, "upload_url": f.URL + "/api/repos" + project + "/upload/" + tag + "{?name,label}"}
 	}
 	byID := func(id string) (string, int, *stored) {
 		for dir := range f.dirs {
@@ -164,12 +160,27 @@ func (f *forge) github(r *http.Request, path string, body []byte) (int, any) {
 		return "", 0, nil
 	}
 	switch rest, ok := "", false; {
+	case path == "/releases/latest":
+		if f.latest == "" {
+			return 404, nil
+		}
+		return 200, release(f.latest)
+	case path == "/releases" && r.Method == "GET":
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		all := []any{}
+		for i := len(f.releases) - 1 - (page-1)*100; i >= 0 && len(all) < 100; i-- {
+			all = append(all, release(f.releases[i]))
+		}
+		return 200, all
 	case path == "/releases":
 		if f.dirs[in.Tag] != nil {
 			return 422, nil
 		}
 		f.dirs[in.Tag] = []stored{}
 		f.releases = append(f.releases, in.Tag)
+		if in.Latest != "false" {
+			f.latest = in.Tag
+		}
 		return 201, release(in.Tag)
 	case cut(path, "/releases/tags/", &rest, &ok):
 		if f.dirs[rest] == nil {
@@ -183,7 +194,7 @@ func (f *forge) github(r *http.Request, path string, body []byte) (int, any) {
 		}
 		f.add(rest, name, body)
 		return 201, map[string]any{}
-	case cut(path, "/releases/assets/", &rest, &ok), cut(path, "/git/blobs/", &rest, &ok):
+	case cut(path, "/releases/assets/", &rest, &ok):
 		dir, i, s := byID(rest)
 		if s == nil {
 			return 404, nil
@@ -192,16 +203,19 @@ func (f *forge) github(r *http.Request, path string, body []byte) (int, any) {
 			f.dirs[dir] = slices.Delete(f.dirs[dir], i, i+1)
 			return 204, nil
 		}
-		accept := "application/octet-stream"
-		if strings.HasPrefix(path, "/git/") {
-			accept = "application/vnd.github.raw+json"
-		}
-		if r.Header.Get("Accept") != accept {
+		if r.Header.Get("Accept") != "application/octet-stream" {
 			return 200, map[string]any{"id": s.id}
 		}
 		return 200, *s.data
 	case cut(path, "/releases/", &rest, &ok):
 		n, _ := strconv.Atoi(strings.TrimSuffix(rest, "/assets"))
+		if r.Method == "PATCH" {
+			if semver.Prerelease(f.releases[n]) != "" {
+				return 422, nil
+			}
+			f.latest = f.releases[n]
+			return 200, nil
+		}
 		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 		list := f.dirs[f.releases[n]]
 		all := []map[string]any{}
@@ -210,55 +224,6 @@ func (f *forge) github(r *http.Request, path string, body []byte) (int, any) {
 			all = append(all, map[string]any{"id": id, "name": s.name})
 		}
 		return 200, all
-	case path == "/git/ref/heads/gh-pages":
-		if !f.branch {
-			return 404, nil
-		}
-		return 200, map[string]any{}
-	case path == "/git/trees", path == "/git/commits":
-		return 201, map[string]any{"sha": "x"}
-	case path == "/git/refs":
-		if f.branch {
-			return 422, nil
-		}
-		f.branch = true
-		return 201, nil
-	case path == "/pages":
-		if !f.on {
-			return 404, nil
-		}
-		return 200, map[string]any{}
-	case path == "/pages/builds":
-		if f.on {
-			f.site = slices.Clone(f.dirs[metadataDir])
-		}
-		return 201, nil
-	case path == "/contents/tuf":
-		all := []map[string]any{}
-		for _, s := range f.dirs[metadataDir] {
-			all = append(all, map[string]any{"name": s.name, "sha": s.id})
-		}
-		if len(all) == 0 {
-			return 404, nil
-		}
-		return 200, all
-	case cut(path, "/contents/tuf/", &rest, &ok):
-		i, s := f.find(metadataDir, func(s stored) bool { return s.name == rest })
-		switch {
-		case in.Branch != "gh-pages" || !f.branch:
-			return 404, nil
-		case s != nil && in.SHA == "":
-			return 422, nil
-		case s != nil && in.SHA != s.id || s == nil && in.SHA != "":
-			return 409, nil
-		}
-		if s != nil {
-			f.dirs[metadataDir] = slices.Delete(f.dirs[metadataDir], i, i+1)
-		}
-		if r.Method == "PUT" {
-			f.add(metadataDir, rest, in.Content)
-		}
-		return 200, map[string]any{}
 	}
 	return 404, nil
 }
@@ -348,9 +313,11 @@ func (r *reader) latest() (string, error) {
 }
 
 // With READ_URL set, the test program reads a release from a real server.
+// READ_LISTS is where the metadata is, if it isn't in tuf/ there.
 func TestMain(m *testing.M) {
+	retryGap = time.Millisecond
 	if url := os.Getenv("READ_URL"); url != "" {
-		got, err := (&reader{url + "/" + metadataDir, url, os.Getenv("READ_ROOT"), os.Getenv("READ_TOKEN"), os.Getenv("READ_DIR")}).latest()
+		got, err := (&reader{cmp.Or(os.Getenv("READ_LISTS"), url+"/"+metadataDir), url, os.Getenv("READ_ROOT"), os.Getenv("READ_TOKEN"), os.Getenv("READ_DIR")}).latest()
 		if err != nil {
 			fmt.Println(err)
 			os.Exit(1)
@@ -383,7 +350,7 @@ func (w *world) newReader(name string) *reader {
 	files := w.f.URL + "/api/packages/me/generic/tool"
 	lists := files + "/" + metadataDir
 	if w.f.kind == "github" {
-		files, lists = w.f.URL+project+"/releases/download", w.f.URL+"/site/"+metadataDir
+		files, lists = w.f.URL+project+"/releases/download", w.f.URL+project+"/releases/latest/download"
 	}
 	r := &reader{lists: lists, files: files, root: w.dir + "/" + name + ".root.json", dir: w.dir + "/" + name}
 	b, err := os.ReadFile(w.roots + "/1.root.json")
@@ -544,6 +511,14 @@ func TestExpiredListIsRefusedAndRenewed(t *testing.T) {
 	w.has("body v1.0.0")
 }
 
+// listDir is where readers find the list.
+func (w *world) listDir() string {
+	if w.f.kind == "github" {
+		return w.f.latest
+	}
+	return metadataDir
+}
+
 // forge publishes an evil list, the way someone with only the key and a way in would.
 func (w *world) forge(thief *publisher, number int64) {
 	list := metadata.Targets(time.Now().Add(listLife))
@@ -562,12 +537,12 @@ func (w *world) forge(thief *publisher, number int64) {
 		b, err := sign()
 		w.ok(err)
 		if name == "timestamp.json" {
-			w.f.swap(metadataDir, name, b)
+			w.f.swap(w.listDir(), name, b)
 			continue
 		}
 		w.ok(thief.lists.create(name, b))
 	}
-	w.ok(thief.place.done())
+	w.ok(thief.place.done(thief.lists))
 }
 
 func TestStolenKeyCantUseUpTheNumbers(t *testing.T) {
@@ -638,9 +613,11 @@ func TestLostRootKeyIsReplaced(t *testing.T) {
 	w.has("body v1.1.0")
 }
 
+// On GitHub the workflow runs one release job at a time.
 func TestReleasesAtOnceAreAllKept(t *testing.T) {
 	t.Parallel()
-	everyForge(t, func(w *world) {
+	w := newWorld(t, "packages", false)
+	{
 		var wg sync.WaitGroup
 		errs := make([]error, 5)
 		for i := range errs {
@@ -656,14 +633,14 @@ func TestReleasesAtOnceAreAllKept(t *testing.T) {
 		if n := len(up.GetTopLevelTargets()); n != len(errs) {
 			w.Fatalf("%d of %d releases on the list", n, len(errs))
 		}
-	})
+	}
 }
 
 // A release job can die at any point. Readers must keep a version, and running
 // the job again must finish it.
 func TestReleaseJobDiesAtEveryWrite(t *testing.T) {
 	t.Parallel()
-	for kind, writes := range map[string]int{"github": 6, "packages": 5} {
+	for kind, writes := range map[string]int{"github": 7, "packages": 5} {
 		for _, after := range []bool{false, true} {
 			for at := 1; at <= writes; at++ {
 				t.Run(fmt.Sprintf("%s after=%v write %d", kind, after, at), func(t *testing.T) {
@@ -676,11 +653,10 @@ func TestReleaseJobDiesAtEveryWrite(t *testing.T) {
 					if w.f.kill(0, false) < at {
 						t.Fatal("a release makes fewer writes")
 					}
-					// Only a lost reply to making the release page is made good at once.
-					if !died && !(at == 1 && after && kind != "packages") {
-						t.Fatal("the job didn't notice")
-					}
 					w.update() // may fail, but must not lose the version it had
+					if !died {
+						w.has("body v1.1.0")
+					}
 					if w.got != "body v1.0.0" && w.got != "body v1.1.0" {
 						t.Fatalf("has %q", w.got)
 					}
@@ -693,9 +669,25 @@ func TestReleaseJobDiesAtEveryWrite(t *testing.T) {
 	}
 }
 
+func TestWithdrawingAgainFinishesTheJob(t *testing.T) {
+	t.Parallel()
+	everyForge(t, func(w *world) {
+		w.publish("v1.0.0")
+		w.publish("v1.1.0")
+		w.f.kill(2, false) // the new list is there, but readers aren't pointed at it
+		if w.publisher().withdraw("v1.1.0") == nil {
+			t.Fatal("the job didn't notice")
+		}
+		w.f.kill(0, false)
+		w.fails(w.publisher().withdraw("v1.1.0"), "isn't on the list")
+		w.ok(w.update())
+		w.has("body v1.0.0")
+	})
+}
+
 func TestOldListsAreCleanedUp(t *testing.T) {
 	t.Parallel()
-	w := newWorld(t, "github", false)
+	w := newWorld(t, "packages", false)
 	for i := range keepLists + 10 {
 		w.publish(fmt.Sprintf("v1.0.%d", i))
 	}
@@ -706,15 +698,60 @@ func TestOldListsAreCleanedUp(t *testing.T) {
 	w.has(fmt.Sprintf("body v1.0.%d", keepLists+9))
 }
 
-func TestPagesMustBeOn(t *testing.T) {
+func TestListMovesToTheLatestRelease(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, "github", false)
-	w.f.on = false
-	w.fails(w.publisher().publish("v1.0.0", w.dist("body v1.0.0")), "GitHub Pages is off")
-	w.f.on = true
+	at := func(tag string) {
+		t.Helper()
+		if w.f.latest != tag {
+			t.Fatalf("the latest release is %q, want %q", w.f.latest, tag)
+		}
+	}
+	w.ok(w.publisher().renew(2 * listLife)) // nothing to renew yet
+	w.publish("v1.0.0-rc1")
+	at("")
+	w.publish("v1.0.0-rc2")
 	w.publish("v1.0.0")
+	at("v1.0.0")
+	if n := len(w.f.dirs["v1.0.0"]); n != 5 {
+		t.Fatalf("%d files on the page, want the program and 4 for the list", n)
+	}
+	w.ok(w.update())
+	w.publish("v1.1.0")
+	w.publish("v1.0.1") // a fix for people on the old version
+	w.publish("v2.0.0-rc1")
+	at("v1.1.0")
+	w.ok(w.publisher().renew(2 * listLife))
+	w.ok(w.publisher().withdraw("v1.1.0"))
+	at("v1.1.0")
+	w.ok(w.update())
+	w.has("body v1.0.1")
+	up, err := w.reader.list()
+	w.ok(err)
+	if n := len(up.GetTopLevelTargets()); n != 5 {
+		t.Fatalf("%d files on the list, want 5", n)
+	}
+}
+
+// Someone can make a release by hand, which GitHub then calls the latest.
+func TestReleaseMadeByHand(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, "github", false)
+	w.publish("v1.0.0")
+	w.f.dirs["v3.0.0"], w.f.releases, w.f.latest = []stored{}, append(w.f.releases, "v3.0.0"), "v3.0.0"
+	w.fails(w.update(), "404")
+	w.ok(w.publisher().renew(0))
 	w.ok(w.update())
 	w.has("body v1.0.0")
+}
+
+func TestFilesCantTakeTheListsNames(t *testing.T) {
+	t.Parallel()
+	w := newWorld(t, "github", false)
+	for _, name := range []string{"timestamp.json", "2.targets.json", "1.root.json"} {
+		w.file = name
+		w.fails(w.publisher().publish("v1.0.0", w.dist("x")), "TUF uses")
+	}
 }
 
 func TestPlaces(t *testing.T) {

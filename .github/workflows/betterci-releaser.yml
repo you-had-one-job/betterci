@@ -17,6 +17,10 @@ on:
 jobs:
   releaser:
     runs-on: ubuntu-24.04
+    # One release at a time: each one moves the list to its own page.
+    concurrency:
+      group: releaser
+      queue: max
     steps:
       - name: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

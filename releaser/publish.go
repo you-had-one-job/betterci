@@ -16,7 +16,7 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// metadataDir holds a program's TUF metadata.
+// metadataDir holds a program's TUF metadata in a package repository.
 const metadataDir = "tuf"
 
 // keepLists bounds how many old lists stay, for readers that are part way through one.
@@ -63,7 +63,11 @@ func versioned(name, role string) (int64, bool) {
 // newest returns the newest list signed by the current key, and the highest
 // number in use, which may be on a list that a stolen key signed.
 func (p *publisher) newest() (*targetsMeta, int64, []file, error) {
-	all, err := p.lists.list()
+	var all []file
+	var err error
+	if p.lists != nil {
+		all, err = p.lists.list()
+	}
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -98,26 +102,16 @@ func (p *publisher) newest() (*targetsMeta, int64, []file, error) {
 }
 
 // change edits the list and publishes it, starting over if another job got in first.
-func (p *publisher) change(edit func(*targetsMeta) (bool, error)) error {
-	var err error
-	if p.lists, err = p.place.metadata(); err != nil {
+func (p *publisher) change(version string, edit func(*targetsMeta) (bool, error)) error {
+	from, to, err := p.place.metadata(version)
+	if err != nil {
 		return err
 	}
 	for try := 0; try < 10; try++ {
+		p.lists = from
 		cur, top, all, err := p.newest()
 		if err != nil {
 			return err
-		}
-		have := map[string]bool{}
-		for _, f := range all {
-			have[f.name] = true
-		}
-		for name, b := range p.roots {
-			if !have[name] {
-				if err := p.lists.create(name, b); err != nil && !errors.Is(err, errExists) {
-					return err
-				}
-			}
 		}
 		changed, err := edit(cur)
 		if err != nil {
@@ -125,7 +119,22 @@ func (p *publisher) change(edit func(*targetsMeta) (bool, error)) error {
 		}
 		stale := cur.Signed.Version < top && len(cur.Signed.Targets) > 0
 		if !changed && !stale {
+			if from == nil {
+				return nil // nothing published yet
+			}
+			if err := p.addRoots(all); err != nil {
+				return err
+			}
 			return p.finish()
+		}
+		if from != to {
+			p.lists = to
+			if all, err = to.list(); err != nil {
+				return err
+			}
+		}
+		if err := p.addRoots(all); err != nil {
+			return err
 		}
 		cur.Signed.Version = top + 1
 		cur.Signed.Expires = time.Now().UTC().Add(listLife)
@@ -145,6 +154,19 @@ func (p *publisher) change(edit func(*targetsMeta) (bool, error)) error {
 		return p.finish()
 	}
 	return errors.New("other jobs kept publishing; run this again")
+}
+
+// addRoots puts the root files that are missing next to the list.
+func (p *publisher) addRoots(have []file) error {
+	for name, b := range p.roots {
+		if slices.ContainsFunc(have, func(f file) bool { return f.name == name }) {
+			continue
+		}
+		if err := p.lists.create(name, b); err != nil && !errors.Is(err, errExists) {
+			return err
+		}
+	}
+	return nil
 }
 
 func signed[T metadata.Roles](p *publisher, role string, m *metadata.Metadata[T]) ([]byte, error) {
@@ -188,7 +210,7 @@ func (p *publisher) finish() error {
 			}
 		}
 		if snapped && stamped {
-			return errors.Join(p.prune(all, v), p.place.done())
+			return errors.Join(p.prune(all, v), p.place.done(p.lists))
 		}
 		if !snapped {
 			s := metadata.Snapshot(t.Signed.Expires)
@@ -281,6 +303,11 @@ func (p *publisher) publish(version, dist string) error {
 	if len(files) == 0 {
 		return fmt.Errorf("no files in %s", dist)
 	}
+	for name := range files {
+		if isMetadata(name) {
+			return fmt.Errorf("%s is a name that TUF uses; call the file something else", name)
+		}
+	}
 	entries := map[string]*metadata.TargetFiles{}
 	for name, b := range files {
 		target := version + "/" + name
@@ -288,7 +315,7 @@ func (p *publisher) publish(version, dist string) error {
 			return err
 		}
 	}
-	return p.change(func(t *targetsMeta) (bool, error) {
+	return p.change(version, func(t *targetsMeta) (bool, error) {
 		old := map[string]*metadata.TargetFiles{}
 		for name, f := range t.Signed.Targets {
 			if strings.HasPrefix(name, version+"/") {
@@ -315,6 +342,16 @@ func (p *publisher) publish(version, dist string) error {
 		p.say("publishing %s", version)
 		return true, nil
 	})
+}
+
+// isMetadata says whether a release page could need this name for the list.
+func isMetadata(name string) bool {
+	for _, role := range []string{metadata.ROOT, metadata.TARGETS, metadata.SNAPSHOT} {
+		if _, ok := versioned(name, role); ok {
+			return true
+		}
+	}
+	return name == "timestamp.json"
 }
 
 func isPrerelease(version string) bool { return semver.Prerelease(version) != "" }
@@ -356,24 +393,26 @@ func (p *publisher) upload(version string, files map[string][]byte) error {
 
 // withdraw takes a version off the list, so the one before is current again.
 func (p *publisher) withdraw(version string) error {
-	return p.change(func(t *targetsMeta) (bool, error) {
-		n := 0
+	n := 0
+	err := p.change("", func(t *targetsMeta) (bool, error) {
+		n = 0
 		for name := range t.Signed.Targets {
 			if strings.HasPrefix(name, version+"/") {
 				delete(t.Signed.Targets, name)
 				n++
 			}
 		}
-		if n == 0 {
-			return false, fmt.Errorf("%s isn't published", version)
-		}
-		return true, nil
+		return n > 0, nil // with nothing to do, this still finishes a job that died
 	})
+	if err == nil && n == 0 {
+		err = fmt.Errorf("%s isn't on the list", version)
+	}
+	return err
 }
 
 // renew signs the list again before it expires.
 func (p *publisher) renew(within time.Duration) error {
-	return p.change(func(t *targetsMeta) (bool, error) {
+	return p.change("", func(t *targetsMeta) (bool, error) {
 		return len(t.Signed.Targets) > 0 && time.Until(t.Signed.Expires) < within, nil
 	})
 }

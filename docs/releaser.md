@@ -12,10 +12,10 @@ to = ["github"]         # the default; can list several places
 
 | `to` | Files | Metadata |
 |---|---|---|
-| `github` | The version's release page | GitHub Pages, in `tuf/` |
+| `github` | The version's release page | The latest release's page |
 | `https://<forge>/api/packages/<owner>/generic/<program>` | A Forgejo package repository | The same repository, under `tuf/` |
 
-For GitHub, serve Pages from the branch `gh-pages`. `releaser` makes the branch on the first release and leaves other files in it alone. The job's token needs `contents: write` and `pages: write`. GitHub may serve a file from Pages for 10 minutes after it changes.
+On GitHub, each new version's page gets four small files next to the program: `timestamp.json`, and a numbered `root.json`, `snapshot.json` and `targets.json`. `releaser` then makes that release the latest one, because readers look there. A prerelease or an older version leaves them where they are. Don't delete the latest release, even after `withdraw`: the list goes with it. The job's token needs `contents: write`. Leave GitHub's immutable releases off, or the list can't be renewed. GitHub can serve the old list for about a minute after a change.
 
 | Variable | Use |
 |---|---|
@@ -25,7 +25,7 @@ For GitHub, serve Pages from the branch `gh-pages`. `releaser` makes the branch 
 
 ## In a release
 
-`betterci-release.yml` runs `releaser publish` when `ci.toml` has a `[releaser]` section. On GitHub, add `pages: write` to the permissions of the workflow that calls it. On Forgejo, the files go to the package repository and there is no release page.
+`betterci-release.yml` runs `releaser publish` when `ci.toml` has a `[releaser]` section. On Forgejo, the files go to the package repository and there is no release page.
 
 Add a second workflow that keeps the list from running out, and can take a version back:
 
@@ -41,7 +41,6 @@ on:
         type: string
 permissions:    # GitHub only
   contents: write
-  pages: write
 jobs:
   releaser:
     uses: you-had-one-job/betterci/.github/workflows/betterci-releaser.yml@v1

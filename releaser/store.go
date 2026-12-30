@@ -33,9 +33,12 @@ type folder interface {
 // place is where a program's releases go.
 type place interface {
 	version(tag string) (folder, error)
-	metadata() (folder, error)
-	// done is called once new metadata is complete.
-	done() error
+	// metadata says where the metadata is, and where to put it when a version is
+	// published. There is no version when the list is only edited. Both are nil
+	// if nothing was ever published.
+	metadata(version string) (from, to folder, err error)
+	// done is called once the metadata in a folder is complete.
+	done(folder) error
 }
 
 // newPlace takes "github", or the address of a Forgejo package repository:
@@ -92,9 +95,23 @@ func isCode(err error, codes ...int) bool {
 	return false
 }
 
-// do sends in, as it is if it's bytes and as JSON otherwise, and reads the
-// answer into out the same way.
+var retryGap = time.Second
+
+// do makes one request, and repeats it after a server error if that's harmless.
 func (c client) do(method, u string, in, out any) error {
+	for try := 1; ; try++ {
+		err := c.once(method, u, in, out)
+		var h *httpError
+		if method == "POST" || method == "PUT" || try == 4 || !errors.As(err, &h) || h.code < 500 {
+			return err
+		}
+		time.Sleep(time.Duration(try) * retryGap)
+	}
+}
+
+// once sends in, as it is if it's bytes and as JSON otherwise, and reads the
+// answer into out the same way.
+func (c client) once(method, u string, in, out any) error {
 	body, raw := in.([]byte)
 	if !raw && in != nil {
 		var err error
@@ -114,9 +131,6 @@ func (c client) do(method, u string, in, out any) error {
 	if wantBytes {
 		// GitHub describes the file in JSON unless it's asked in just this way.
 		req.Header.Set("Accept", "application/octet-stream")
-		if strings.Contains(u, "/git/blobs/") {
-			req.Header.Set("Accept", "application/vnd.github.raw+json")
-		}
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
@@ -147,8 +161,11 @@ type packages struct {
 }
 
 func (p *packages) version(tag string) (folder, error) { return &packageFolder{p, tag}, nil }
-func (p *packages) metadata() (folder, error)          { return p.version(metadataDir) }
-func (p *packages) done() error                        { return nil }
+func (p *packages) done(folder) error                  { return nil }
+func (p *packages) metadata(string) (from, to folder, err error) {
+	f := &packageFolder{p, metadataDir}
+	return f, f, nil
+}
 
 type packageFolder struct {
 	*packages
