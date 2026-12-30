@@ -190,7 +190,7 @@ jobs:
               -d "$(python3 -c 'import json,os; print(json.dumps({"tag_name": os.environ["GITHUB_REF_NAME"], "name": os.environ["GITHUB_REF_NAME"]}))')" \
               "$api" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
           fi
-          existing="$(curl -sf -H "Authorization: token ${GITHUB_TOKEN}" "${api}/${rel_id}/assets" || printf '[]')"
+          existing="$(curl -sf -H "Authorization: token ${GITHUB_TOKEN}" "${api}/${rel_id}/assets")"
           for f in "$CI_DIST"/*; do
             [ -f "$f" ] || continue
             bn="$(basename "$f")"
