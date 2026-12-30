@@ -2,6 +2,7 @@
 """Unit and integration tests for bin/ci."""
 from __future__ import annotations
 
+import http.server
 import importlib.machinery
 import importlib.util
 import json
@@ -250,6 +251,127 @@ sys.exit(0)
             self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "bad_recipe"}).returncode, 1)
             self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "net_err"}).returncode, 75)
             self.assertEqual(run_ci(repo, {**base_env, "CI_REGISTRY": "ghcr.io/org", "FAKE_MODE": "auth_fallback"}).returncode, 0)
+
+    def test_tools_publishes_only_a_missing_image_and_hides_the_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, log, repo = (os.path.join(tmp, n) for n in ("bin", "log", "proj"))
+            os.makedirs(bin_dir)
+            fake = f"""
+import os, sys
+args = sys.argv[1:]
+if args[:2] == ["manifest", "inspect"]:
+    sys.exit("no such manifest: " + args[2] if os.environ.get("MISSING") else 0)
+auth = open(args[args.index("--authfile") + 1]).read() if "--authfile" in args else ""
+open({log!r}, "a").write(f"{{' '.join(args)}} token={{'REGISTRY_TOKEN' in os.environ}} auth={{len(auth) > 20}}\\n")
+"""
+            for name in ("docker", "buildah"):
+                mk_fake_engine(bin_dir, name, fake)
+            mk_repo(repo, {"ci/Containerfile": "FROM x\n", "ci/check": "#!/bin/sh\n"})
+            out_file = os.path.join(tmp, "out")
+            base = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "CI_HOME": os.path.join(tmp, "home"), "GITHUB_REPOSITORY": "Me/App",
+                    "GITHUB_SERVER_URL": "http://127.0.0.1:1", "GITHUB_OUTPUT": out_file, "REGISTRY_USER": "bot", "REGISTRY_TOKEN": "hidden"}
+
+            r = run_ci(repo, base, "tools")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertRegex(r.stdout, r"^127\.0\.0\.1:1/me/app/tools:[0-9a-f]{16}-")
+            with open(out_file, encoding="utf-8") as f:
+                self.assertEqual(f.read(), f"image={r.stdout}")
+            self.assertFalse(os.path.exists(log))
+
+            r = run_ci(repo, {**base, "MISSING": "1"}, "tools")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(log, encoding="utf-8") as f:
+                build, push = f.read().splitlines()
+            self.assertIn(" bud ", build)
+            self.assertIn("token=False auth=False", build)
+            self.assertIn(" push ", push)
+            self.assertIn("auth=True", push)
+            self.assertNotIn("hidden", r.stdout + r.stderr)
+
+            r = run_ci(repo, {**base, "MISSING": "1", "REGISTRY_TOKEN": ""}, "tools")
+            self.assertEqual(r.returncode, 1, r.stderr)
+            self.assertIn("forks", r.stderr)
+
+            with open(os.path.join(repo, "ci.toml"), "w", encoding="utf-8") as f:
+                f.write('image = "docker.io/library/python:3.15"\n')
+            self.assertEqual(run_ci(repo, {**base, "MISSING": "1"}, "tools").stdout, "docker.io/library/python:3.15\n")
+
+    def test_the_tools_image_depends_on_its_recipe_and_inputs_alone(self):
+        ci_mod = load_ci()
+        with tempfile.TemporaryDirectory() as tmp:
+            def write(name, text):
+                os.makedirs(os.path.dirname(os.path.join(tmp, name)), exist_ok=True)
+                with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+
+            def key():
+                return ci_mod.image_key(tmp, "ci/Containerfile", ["lock/a", "deps"])
+
+            for name in ("ci/Containerfile", "ci/check", "lock/a", "deps/x/y"):
+                write(name, "1")
+            first = key()
+            with ci_mod.image_context(tmp, "ci/Containerfile", ["lock/a", "deps"]) as ctx:
+                seen = sorted(os.path.relpath(os.path.join(c, n), ctx) for c, _, names in os.walk(ctx) for n in names)
+            self.assertEqual(seen, ["ci/Containerfile", "deps/x/y", "lock/a"])
+            write("ci/check", "2")
+            self.assertEqual(key(), first)
+            for name in ("ci/Containerfile", "lock/a", "deps/x/y"):
+                write(name, "2")
+                self.assertNotEqual(key(), first, name)
+                write(name, "1")
+
+    def test_the_forge_names_its_registry_and_keeps_ten_images(self):
+        ci_mod = load_ci()
+        tags = [f"{i:016x}-x86_64" for i in range(12)]
+        packages = [{"name": "app/tools", "version": t, "created_at": f"2026-01-{i + 1:02d}T00:00:00Z"} for i, t in enumerate(tags)]
+        packages += [{"name": "app/tools", "version": "keep-me", "created_at": "2020-01-01T00:00:00Z"},
+                     {"name": "other-app/tools", "version": tags[0], "created_at": "2020-01-01T00:00:00Z"}]
+        deleted = []
+
+        class Forge(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v2/":
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Bearer realm="https://public.example/v2/token",service="x"')
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(packages).encode())
+
+            def do_DELETE(self):
+                deleted.append(self.path)
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *_):
+                pass
+
+        with http.server.HTTPServer(("127.0.0.1", 0), Forge) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            forge = f"http://127.0.0.1:{srv.server_port}"
+            ci_mod.drop_old_tools(forge, "me/app", "bot", "hidden")
+            host = ci_mod.registry_host(forge)
+            srv.shutdown()
+        self.assertEqual(deleted, [f"/api/v1/packages/me/container/app%2Ftools/{t}" for t in (tags[1], tags[0])])
+        self.assertEqual(host, "public.example")
+
+    @unittest.skipUnless(sys.platform == "linux", "needs Linux namespaces")
+    def test_job_mode_has_localhost_and_no_other_network(self):
+        check = """#!/usr/bin/env python3
+import socket
+s = socket.create_server(("127.0.0.1", 0)); socket.create_connection(s.getsockname(), 5)
+assert [n for _, n in socket.if_nameindex()] == ["lo"], socket.if_nameindex()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "proj")
+            mk_repo(repo, {"ci/check": check})
+            r = run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "job"})
+            if "can't turn the network off" in r.stderr:
+                self.skipTest("this machine allows no user namespaces")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            mk_repo(repo, {"ci.toml": 'capabilities = ["NET_ADMIN"]\n'})
+            self.assertEqual(run_ci(repo, {"CI_HOME": os.path.join(tmp, "home"), "CI_MODE": "job"}).returncode, 1)
 
     def test_mounts_allowlist_scrubbed_env_and_deploy(self):
         with tempfile.TemporaryDirectory() as tmp:

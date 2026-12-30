@@ -14,14 +14,6 @@ on:
         type: string
         required: false
         default: "deploy"
-      mode:
-        type: string
-        required: false
-        default: "container"
-      registry:
-        type: string
-        required: false
-        default: ""
   workflow_dispatch:
     inputs:
       environment:
@@ -36,8 +28,37 @@ concurrency:
   group: deploy-${{ github.repository }}-${{ inputs.environment }}
   cancel-in-progress: false
 jobs:
+  tools:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.run.outputs.image }}
+    steps:
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        with:
+          command: tools
+          target: ${{ inputs.target }}
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@v1
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@v1
+        with:
+          retryable: ${{ runner.temp }}/verdict.json
   deploy:
+    needs: tools
     runs-on: ${{ inputs.runner_label || 'deploy' }}
+    container:
+      image: ${{ needs.tools.outputs.image }}
     steps:
       - name: status-pending
         env:
@@ -45,15 +66,16 @@ jobs:
           DEPLOY_ENV: ${{ inputs.environment }}
         run: |
           set -euo pipefail
-          api="${CI_FORGE_URL:-${GITHUB_SERVER_URL}}/api/v1/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}"
-          body="$(python3 - <<'PY'
-          import json, os
+          python3 - <<'PY'
+          import json, os, urllib.request
           env = os.environ["DEPLOY_ENV"]
           url = f"{os.environ.get('GITHUB_SERVER_URL', '')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
-          print(json.dumps({"context": f"deploy/{env}", "state": "pending", "description": "deploying", "target_url": url}))
+          body = json.dumps({"context": f"deploy/{env}", "state": "pending", "description": "deploying", "target_url": url})
+          forge = os.environ.get("CI_FORGE_URL") or os.environ["GITHUB_SERVER_URL"]
+          api = f"{forge}/api/v1/repos/{os.environ['GITHUB_REPOSITORY']}/statuses/{os.environ['GITHUB_SHA']}"
+          headers = {"Authorization": f"token {os.environ['GITHUB_TOKEN']}", "Content-Type": "application/json"}
+          urllib.request.urlopen(urllib.request.Request(api, body.encode(), headers), timeout=30)
           PY
-          )"
-          curl -sf -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" -d "$body" "$api" >/dev/null
       - name: deploy
         id: deploy
         uses: you-had-one-job/betterci@v1
@@ -66,8 +88,7 @@ jobs:
         with:
           command: deploy
           target: ${{ inputs.target }}
-          mode: ${{ inputs.mode }}
-          registry: ${{ inputs.registry }}
+          mode: job
           verdict_file: ${{ runner.temp }}/verdict.json
       - name: status-final
         if: always()
@@ -78,9 +99,8 @@ jobs:
           VERDICT_FILE: ${{ runner.temp }}/verdict.json
         run: |
           set -euo pipefail
-          api="${CI_FORGE_URL:-${GITHUB_SERVER_URL}}/api/v1/repos/${GITHUB_REPOSITORY}/statuses/${GITHUB_SHA}"
-          body="$(python3 - <<'PY'
-          import json, os
+          python3 - <<'PY'
+          import json, os, urllib.request
           env = os.environ["DEPLOY_ENV"]
           outcome = os.environ.get("DEPLOY_OUTCOME", "")
           vpath = os.environ.get("VERDICT_FILE", "")
@@ -95,7 +115,9 @@ jobs:
           state = "success" if ok else "failure"
           desc = "live" if ok else (verdict.get("detail") or f"deploy {outcome or 'failed'}")[:200]
           url = f"{os.environ.get('GITHUB_SERVER_URL', '')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
-          print(json.dumps({"context": f"deploy/{env}", "state": state, "description": desc, "target_url": url}))
+          body = json.dumps({"context": f"deploy/{env}", "state": state, "description": desc, "target_url": url})
+          forge = os.environ.get("CI_FORGE_URL") or os.environ["GITHUB_SERVER_URL"]
+          api = f"{forge}/api/v1/repos/{os.environ['GITHUB_REPOSITORY']}/statuses/{os.environ['GITHUB_SHA']}"
+          headers = {"Authorization": f"token {os.environ['GITHUB_TOKEN']}", "Content-Type": "application/json"}
+          urllib.request.urlopen(urllib.request.Request(api, body.encode(), headers), timeout=30)
           PY
-          )"
-          curl -sf -X POST -H "Authorization: token ${GITHUB_TOKEN}" -H "Content-Type: application/json" -d "$body" "$api" >/dev/null
