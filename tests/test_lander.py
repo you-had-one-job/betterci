@@ -72,7 +72,7 @@ class TestLander(unittest.TestCase):
     def test_3step_verdict_and_wrapper_job_filtering(self):
         # Synthetic workflow_call wrapper with empty runs_on is ignored.
         self.assertTrue(lander.is_wrapper_job({"runs_on": []}))
-        self.assertFalse(lander.is_wrapper_job({"runs_on": ["linux-ci"]}))
+        self.assertFalse(lander.is_wrapper_job({"runs_on": ["ubuntu-latest"]}))
 
         fetches = []
         fetch_log = lambda jid: (fetches.append(jid), "boom detail")[1]
@@ -509,7 +509,7 @@ class TestLander(unittest.TestCase):
             clone_and_commit(work, mrepo.bare_dir, "w", {"w.txt": "1\n"}, "waiting pr", base="main")
             mrepo.create_pr("w", "main", "waiting pr")
             mrepo.on_dispatch = lambda _r, _wf, _ref, _sha: [
-                {"name": "check", "status": "waiting", "runs_on": ["linux-ci"]}
+                {"name": "check", "status": "waiting", "runs_on": ["ubuntu-latest"]}
             ]
             repo.step()
             repo.step()

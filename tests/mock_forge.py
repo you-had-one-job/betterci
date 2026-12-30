@@ -60,7 +60,7 @@ class MockRepo:
         self.blocks: dict[int, list[dict]] = {}
         self.forbid_runners = False
         self.runners: list[dict] = [
-            {"name": "linux-ci-1", "status": "idle", "labels": ["linux-ci", "ubuntu-24.04"]},
+            {"name": "runner-1", "status": "idle", "labels": ["ubuntu-latest", "ubuntu-24.04"]},
             {"name": "mac-ci-1", "status": "idle", "labels": ["macos-ci"]},
             {"name": "win-ci-1", "status": "idle", "labels": ["windows-ci"]},
         ]
@@ -138,7 +138,7 @@ class MockRepo:
                 "name": spec["name"],
                 "status": spec["status"],
                 "attempt": spec.get("attempt", 1),
-                "runs_on": spec["runs_on"] if "runs_on" in spec else ["linux-ci"],
+                "runs_on": spec["runs_on"] if "runs_on" in spec else ["ubuntu-latest"],
                 "steps": spec.get("steps", []),
                 "html_url": f"http://mock/repos/{self.full_name}/actions/runs/{rid}/jobs/{jid}",
             }

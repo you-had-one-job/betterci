@@ -10,6 +10,8 @@ Exit codes:
 from __future__ import annotations
 
 import base64
+import contextlib
+import ctypes
 import glob
 import hashlib
 import json
@@ -19,11 +21,16 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 
 IS_WINDOWS = os.name == "nt"
@@ -39,12 +46,18 @@ TRANSIENT_BUILD_RE = re.compile(
     r"manifest unknown|no route to host|unexpected EOF",
     re.IGNORECASE,
 )
+KEEP_TOOLS = 10  # published images per project
+TOOLS_TAG_RE = re.compile(r"[0-9a-f]{16}-")
 BUILD_LIMIT_S = 1800
 AUTH_ERR_RE = re.compile(r"\b(401|403|unauthorized|forbidden|denied)\b", re.IGNORECASE)
-MISSING_IMG_RE = re.compile(r"manifest unknown|not found|name unknown", re.IGNORECASE)
+MISSING_IMG_RE = re.compile(r"manifest unknown|no such manifest|not found|name unknown", re.IGNORECASE)
 SCRUB_ENV_KEYS = (
     "GITHUB_TOKEN",
+    "FORGEJO_TOKEN",
+    "GITEA_TOKEN",
     "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
     "REGISTRY_USER",
     "REGISTRY_TOKEN",
     "DEPLOY_TOKEN",
@@ -67,7 +80,7 @@ check = "ci/check"
 """
 
 DEFAULT_CONTAINERFILE = """FROM docker.io/library/debian:12.15-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git python3 && rm -rf /var/lib/apt/lists/*
 """
 
 DEFAULT_FORGEJO_CHECK = """name: check
@@ -76,8 +89,7 @@ on:
 jobs:
   linux:
     uses: you-had-one-job/betterci/.forgejo/workflows/betterci-check-linux.yml@v1
-    with:
-      registry: ${{ vars.CI_REGISTRY }}
+    secrets: inherit
 """
 
 DEFAULT_GITHUB_CHECK = """name: check
@@ -300,35 +312,148 @@ def load_config(src: str, target: str | None = None) -> dict:
     return cfg
 
 
-def image_key(src: str, image_rel: str, inputs: list[str]) -> tuple[bytes, str, bool]:
-    """Hash Containerfile, sibling context files next to it, and explicit inputs."""
-    recipe_path = os.path.join(src, image_rel)
-    with open(recipe_path, "rb") as f:
-        recipe = f.read()
-    h = hashlib.sha256()
-    h.update(recipe)
-
-    recipe_dir = os.path.dirname(os.path.abspath(recipe_path))
-    src_abs = os.path.abspath(src)
-    extra_files: set[str] = set()
-    if recipe_dir != src_abs and os.path.isdir(recipe_dir):
-        for cur, dirs, files in os.walk(recipe_dir):
-            dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
-            for fn in sorted(files):
-                full = os.path.join(cur, fn)
-                if os.path.abspath(full) == os.path.abspath(recipe_path):
-                    continue
-                extra_files.add(os.path.relpath(full, src_abs))
+def image_files(src: str, image_rel: str, inputs: list[str]) -> list[str]:
+    """The files that make the tools image: its Containerfile and the declared inputs."""
+    found = {image_rel}
     for rel in inputs:
-        extra_files.add(rel)
+        if os.path.isdir(os.path.join(src, rel)):
+            for cur, _, names in os.walk(os.path.join(src, rel)):
+                found.update(os.path.relpath(os.path.join(cur, n), src) for n in names)
+        elif os.path.isfile(os.path.join(src, rel)):
+            found.add(os.path.normpath(rel))
+    return sorted(found)
 
-    for rel in sorted(extra_files):
-        p = os.path.join(src_abs, rel)
-        h.update(b"\0" + rel.encode("utf-8") + b"\0")
-        if os.path.isfile(p):
-            with open(p, "rb") as f:
-                h.update(f.read())
-    return recipe, h.hexdigest()[:16], bool(extra_files)
+
+def image_key(src: str, image_rel: str, inputs: list[str]) -> str:
+    h = hashlib.sha256()
+    for rel in image_files(src, image_rel, inputs):
+        with open(os.path.join(src, rel), "rb") as f:
+            h.update(rel.encode() + b"\0" + hashlib.sha256(f.read()).digest())
+    return h.hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def image_context(src: str, image_rel: str, inputs: list[str]):
+    """Yield a folder with only the files that image_key counts, so that a build cannot use any other."""
+    with tempfile.TemporaryDirectory() as ctx:
+        for rel in image_files(src, image_rel, inputs):
+            os.makedirs(os.path.dirname(os.path.join(ctx, rel)), exist_ok=True)
+            shutil.copy2(os.path.join(src, rel), os.path.join(ctx, rel))
+        yield ctx
+
+
+def is_recipe(src: str, image: str) -> bool:
+    """Tell a Containerfile in the project from the name of a public image."""
+    return os.path.isfile(os.path.join(src, image)) or not re.search("[:@]", image)
+
+
+def registry_host(forge: str) -> str:
+    """Return the public host of the forge's registry. A job may know the forge by a name that only works inside the runner."""
+    try:
+        urllib.request.urlopen(f"{forge}/v2/", timeout=30).close()
+    except urllib.error.HTTPError as e:
+        e.close()
+        if m := re.search(r'realm="https?://([^/"]+)', e.headers.get("WWW-Authenticate", "")):
+            return m[1]
+    except OSError as e:
+        say(f"could not ask {forge} for its registry: {e}")
+    return forge.split("://", 1)[1]
+
+
+def apt_install(package: str, clean: dict[str, str]) -> bool:
+    apt = ["sudo"] if hasattr(os, "getuid") and os.getuid() else []
+    apt += ["apt-get", "-qq", "-o", "Dpkg::Use-Pty=0"]
+    ubuntu = "/etc/apt/sources.list.d/ubuntu.sources"
+    if os.path.isfile(ubuntu):  # skip the image's other package sources
+        apt += ["-o", f"Dir::Etc::sourcelist={ubuntu}", "-o", "Dir::Etc::sourceparts=-"]
+    for limit, *step in ((20, "update"), (60, "install", "-y", "--no-install-recommends", package)):
+        # apt stays with a mirror that hangs. A new run may pick another.
+        for _ in range(4):
+            try:
+                if subprocess.run([*apt, *step], env=clean, stdout=subprocess.DEVNULL, timeout=limit).returncode == 0:
+                    break
+            except subprocess.TimeoutExpired:
+                say(f"apt-get {step[0]} hung, trying again")
+        else:
+            return False
+    return True
+
+
+def drop_old_tools(forge: str, repo: str, user: str, token: str) -> None:
+    """Delete all but the newest KEEP_TOOLS published images of this project."""
+    owner, name = repo.split("/", 1)
+    package = f"{name}/tools"
+    api = f"{forge}/api/v1/packages/{owner}"
+    headers = {"Authorization": "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()}
+
+    def call(method: str, url: str) -> bytes:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method=method), timeout=30) as r:
+            return r.read()
+
+    try:
+        query = urllib.parse.urlencode({"type": "container", "q": package, "limit": 50})
+        found = [p for p in json.loads(call("GET", f"{api}?{query}")) if p["name"] == package and TOOLS_TAG_RE.match(p["version"])]
+        found.sort(key=lambda p: p["created_at"], reverse=True)
+        for p in found[KEEP_TOOLS:]:
+            call("DELETE", f"{api}/container/{urllib.parse.quote(package, safe='')}/{p['version']}")
+    except (OSError, ValueError, KeyError) as e:
+        say(f"could not delete old tools images: {e}")
+
+
+def publish_tools(src: str, cfg: dict) -> tuple[str, str, str]:
+    """Return (image, kind, detail) after making sure that a runner can pull the project's tools.
+
+    Buildah needs no Docker service, so any runner can do this.
+    """
+    if not is_recipe(src, cfg["image"]):
+        return cfg["image"], "", ""
+    if not os.path.isfile(os.path.join(src, cfg["image"])):
+        return "", "fail", f"missing {cfg['image']}"
+    forge = _origin_prefix(forge_repo_url()).rstrip("/")
+    repo = env("GITHUB_REPOSITORY", "").lower()
+    registry = env("CI_REGISTRY") or f"{registry_host(forge)}/{repo}"
+    ref = f"{registry}/tools:{image_key(src, cfg['image'], cfg['inputs'])}-{platform.machine()}"
+    user, token = env("REGISTRY_USER"), env("REGISTRY_TOKEN")
+    clean = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV_KEYS}
+
+    with tempfile.TemporaryDirectory() as conf:
+        auths = {ref.split("/")[0]: {"auth": base64.b64encode(f"{user}:{token}".encode()).decode()}} if token else {}
+        auth_file = os.path.join(conf, "config.json")
+        with open(auth_file, "w", encoding="utf-8") as f:
+            json.dump({"auths": auths}, f)
+        found = subprocess.run(["docker", "manifest", "inspect", ref], env={**clean, "DOCKER_CONFIG": conf}, capture_output=True, text=True)
+        if found.returncode == 0:
+            return ref, "", ""
+        if not MISSING_IMG_RE.search(found.stderr):
+            return "", "no_result", f"could not look for the tools image: {found.stderr.strip()[-300:]}"
+        if not token:
+            return "", "fail", "the tools changed, and this run has no REGISTRY_TOKEN to publish them. Pull requests from forks never do"
+
+        say(f"building tools from {cfg['image']}")
+        if not shutil.which("buildah"):
+            say("installing buildah")
+            if not apt_install("buildah", clean):
+                return "", "no_result", "could not install buildah"
+        # The build runs without the token, so nothing in the Containerfile can read it.
+        buildah = ["buildah", "--storage-driver", "vfs"]
+        try:
+            with image_context(src, cfg["image"], cfg["inputs"]) as ctx:
+                built = subprocess.run(
+                    [*buildah, "bud", "--isolation", "chroot", "-f", os.path.join(ctx, cfg["image"]), "-t", ref, ctx],
+                    env=clean, stdout=sys.stderr, stderr=subprocess.PIPE, text=True, timeout=BUILD_LIMIT_S,
+                )
+        except subprocess.TimeoutExpired:
+            return "", "no_result", f"{cfg['image']} took over {BUILD_LIMIT_S // 60} minutes to build"
+        sys.stderr.write(built.stderr)
+        if built.returncode:
+            transient = TRANSIENT_BUILD_RE.search(built.stderr)
+            return "", "no_result" if transient else "fail", f"{cfg['image']} failed to build"
+        pushed = subprocess.run([*buildah, "push", "-q", "--authfile", auth_file, ref], env=clean, capture_output=True, text=True)
+        if pushed.returncode:
+            return "", "no_result", f"could not publish the tools image: {pushed.stderr.strip()[-300:]}"
+    if not env("CI_REGISTRY"):
+        drop_old_tools(forge, repo, user, token)
+    return ref, "", ""
 
 
 def record_image_use(engine: str, root: str, repo_key: str, tag: str, ref: str, *, prune: bool) -> None:
@@ -401,11 +526,13 @@ def ensure_tools(engine: str, root: str, repo_key: str, src: str, cfg: dict) -> 
     """Return (image_id, err_kind, detail). err_kind in (None, 'fail', 'no_result')."""
     registry = env("CI_REGISTRY")
     recipe_path = os.path.join(src, cfg["image"])
+    if not is_recipe(src, cfg["image"]):
+        image, err = get_image(engine, cfg["image"], "public")
+        return (image, None, "") if image else ("", "no_result", f"could not pull {cfg['image']}: {err}")
     if not os.path.isfile(recipe_path):
         return "", "fail", f"missing {cfg['image']}"
 
-    recipe, digest, has_context = image_key(src, cfg["image"], cfg["inputs"])
-    tag = f"{digest}-{platform.machine()}"
+    tag = f"{image_key(src, cfg['image'], cfg['inputs'])}-{platform.machine()}"
     ref = f"{registry or 'localhost'}/tools:{tag}"
     record_image_use(engine, root, repo_key, tag, ref, prune=bool(registry))
 
@@ -432,12 +559,10 @@ def ensure_tools(engine: str, root: str, repo_key: str, src: str, cfg: dict) -> 
                     "--cpu-period", "100000",
                     "--cpu-quota", str(int(float(cfg["cpus"]) * 100000)),
                 ]
-            if has_context:
-                build_args += ["-f", recipe_path, src]
-            else:
-                build_args.append("-")
             try:
-                p = subprocess.run(build_args, input=b"" if has_context else recipe, capture_output=True, timeout=BUILD_LIMIT_S)
+                with image_context(src, cfg["image"], cfg["inputs"]) as ctx:
+                    build_args += ["-f", os.path.join(ctx, cfg["image"]), ctx]
+                    p = subprocess.run(build_args, stdin=subprocess.DEVNULL, capture_output=True, timeout=BUILD_LIMIT_S)
             except subprocess.TimeoutExpired:
                 return "", "no_result", f"{cfg['image']} took over {BUILD_LIMIT_S // 60} minutes to build"
             if p.stderr:
@@ -519,7 +644,7 @@ def run_container(
         "--cpus", cfg["cpus"], "--memory", cfg["memory"],
         "-e", "HOME=/ci/home", "-e", "XDG_CACHE_HOME=/cache",
         "-e", "CI_WORK=/ci/work", "-e", "CI_REPORTS=/ci/reports",
-        "-e", "CI_MOUNTS=/ci/mounts",
+        "-e", "CI_MOUNTS=/ci/mounts", "-e", f"CI_CPUS={cfg['cpus']}",
         "-v", f"{box}:/ci", "-v", f"{cache}:/cache", "-w", "/ci/src",
         *opts, *extra, image, "sh", "-c", INSIDE, "sh", *cmd,
     ]
@@ -565,6 +690,21 @@ def run_container(
     return "cut", None
 
 
+def go_offline() -> None:
+    """Give this process a network of its own that has only localhost, as a container without a network has."""
+    uid, gid = os.getuid(), os.getgid()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(0x10000000 | 0x40000000):  # CLONE_NEWUSER | CLONE_NEWNET
+        raise OSError(ctypes.get_errno(), "unshare")
+    for name, text in (("setgroups", "deny"), ("uid_map", f"{uid} {uid} 1"), ("gid_map", f"{gid} {gid} 1")):
+        with open(f"/proc/self/{name}", "w", encoding="ascii") as f:
+            f.write(text)
+    import fcntl
+
+    with socket.socket() as s:
+        fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", 1))  # SIOCSIFFLAGS, IFF_UP
+
+
 def run_native(
     box: str,
     cache: str,
@@ -574,6 +714,8 @@ def run_native(
     mounts: list[tuple[str, str]] = (),
     dist_dir: str | None = None,
     keep_publish_env: bool = False,
+    offline: bool = False,
+    cpus: str = "",
 ) -> tuple[str, int | None]:
     env_run = dict(os.environ)
     if not keep_publish_env:
@@ -585,6 +727,8 @@ def run_native(
         "CI_WORK": os.path.join(box, "work"),
         "CI_REPORTS": os.path.join(box, "reports"),
     })
+    if cpus:
+        env_run["CI_CPUS"] = cpus
     if dist_dir:
         os.makedirs(dist_dir, exist_ok=True)
         env_run["CI_DIST"] = dist_dir
@@ -597,7 +741,13 @@ def run_native(
     else:
         popen_kw["start_new_session"] = True
 
-    p = subprocess.Popen(cmd, **popen_kw)
+    if offline:
+        popen_kw["preexec_fn"] = go_offline
+    try:
+        p = subprocess.Popen(cmd, **popen_kw)
+    except subprocess.SubprocessError:
+        say("this runner can't turn the network off for a check")
+        return "cut", None
     timed_out = False
     rc = None
     try:
@@ -945,8 +1095,8 @@ def main(argv: list[str]) -> int:
             action = "release"
             release_stage = rest[1]
             target = rest[2] if len(rest) > 2 else None
-        elif rest[0] == "deploy":
-            action = "deploy"
+        elif rest[0] in ("deploy", "tools"):
+            action = rest[0]
             target = rest[1] if len(rest) > 1 else None
         elif rest[0] == "check":
             action = "check"
@@ -1004,6 +1154,19 @@ def main(argv: list[str]) -> int:
             say(f"failed: {mount_err}")
             return 1
 
+        if action == "tools":
+            image, kind, detail = publish_tools(src, cfg)
+            if kind:
+                write_verdict(verdict_path, kind, rc=1 if kind == "fail" else None, detail=detail, kind="build", retryable=kind == "no_result")
+                say(f"failed: {detail}" if kind == "fail" else f"no result: {detail}. This is not a failed test")
+                return 1 if kind == "fail" else 75
+            write_verdict(verdict_path, "pass", rc=0, kind="pass")
+            print(image)
+            if env("GITHUB_OUTPUT"):
+                with open(env("GITHUB_OUTPUT"), "a", encoding="utf-8") as f:
+                    f.write(f"image={image}\n")
+            return 0
+
         if override_cmd is not None:
             cmd = override_cmd
         elif action == "release":
@@ -1045,14 +1208,20 @@ def main(argv: list[str]) -> int:
         keep_publish_env = action == "deploy" or (action == "release" and release_stage == "publish")
 
         mode = "native" if opts["native"] else default_mode()
-        if mode == "native" and mounts:
+        net = None if (action == "deploy" or (action == "release" and release_stage in ("build", "publish"))) else cfg.get("network", "none")
+        if mode == "job" and (cfg["sandbox"] or set(cfg["capabilities"]) - {"kvm"}):
+            msg = "capabilities and sandbox need container mode"
+            write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="config", retryable=False)
+            say(f"failed: {msg}")
+            return 1
+        if mode != "container" and mounts:
             msg = "named mounts require container mode for read-only enforcement"
             write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="config", retryable=False)
             say(f"failed: {msg}")
             return 1
         if mode == "container":
             recipe_path = os.path.join(src, cfg["image"])
-            if not os.path.isfile(recipe_path):
+            if is_recipe(src, cfg["image"]) and not os.path.isfile(recipe_path):
                 msg = f"missing {cfg['image']} (container mode is fail-closed)"
                 write_verdict(verdict_path, "fail", rc=1, detail=msg, kind="missing_image", retryable=False)
                 say(f"failed: {msg}")
@@ -1068,7 +1237,7 @@ def main(argv: list[str]) -> int:
         left = lambda: limit - (time.time() - start)
         attempt = int(env("CI_ATTEMPT") or env("GITHUB_RUN_ATTEMPT") or "1")
 
-        if mode == "native":
+        if mode != "container":
             if cfg["fetch"] and action not in ("release", "deploy"):
                 fcmd = parse_cmd(cfg["fetch"])
                 for wait in (1, 5, 0):
@@ -1087,7 +1256,8 @@ def main(argv: list[str]) -> int:
                     write_verdict(verdict_path, "no_result", detail=msg, kind="fetch", retryable=True)
                     say(f"no result: {msg}. This is not a failed test")
                     return 75
-            say(f"running {' '.join(cmd)} natively")
+            offline = mode == "job" and net == "none"
+            say(f"running {' '.join(cmd)} {'in this job, offline' if offline else 'natively'}")
             outcome, rc = run_native(
                 box,
                 cache,
@@ -1096,6 +1266,8 @@ def main(argv: list[str]) -> int:
                 mounts=mounts,
                 dist_dir=dist_dir,
                 keep_publish_env=keep_publish_env,
+                offline=offline,
+                cpus=cfg["cpus"],
             )
         else:
             image, err_kind, detail = ensure_tools(engine, root, repo_key, src, cfg)
@@ -1127,7 +1299,6 @@ def main(argv: list[str]) -> int:
                     say(f"no result: {msg}. This is not a failed test")
                     return 75
 
-            net = None if (action == "deploy" or (action == "release" and release_stage in ("build", "publish"))) else cfg.get("network", "none")
             say(f"running {' '.join(cmd)} with {image[-64:][:12]}")
             outcome, rc = run_container(
                 engine,

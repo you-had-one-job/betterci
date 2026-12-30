@@ -4,6 +4,7 @@ on:
 jobs:
   linux:
     uses: ./.forgejo/workflows/betterci-check-linux.yml
+    secrets: inherit
   macos:
     uses: ./.forgejo/workflows/betterci-check-macos.yml
     with:

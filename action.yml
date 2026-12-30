@@ -2,7 +2,7 @@ name: betterci
 description: Run a project check, deploy, or release stage via you-had-one-job/betterci bin/ci.
 inputs:
   command:
-    description: Subcommand passed to ci (check, deploy, release build|verify|publish), denylist-scan, or releaser publish|renew|withdraw
+    description: Subcommand passed to ci (check, tools, deploy, release build|verify|publish), denylist-scan, or releaser publish|renew|withdraw
     required: false
     default: check
   target:
@@ -10,7 +10,7 @@ inputs:
     required: false
     default: ""
   mode:
-    description: Execution mode (container or native)
+    description: Execution mode (container, native, or job for a job that already runs in the tools image)
     required: false
     default: ""
   registry:
@@ -29,10 +29,15 @@ inputs:
     description: Exit 0 iff verdict file is retryable
     required: false
     default: ""
+outputs:
+  image:
+    description: The image that the tools command found or published
+    value: ${{ steps.ci.outputs.image }}
 runs:
   using: composite
   steps:
     - name: Run ci
+      id: ci
       shell: bash
       env:
         CI_MODE: ${{ inputs.mode }}
@@ -46,6 +51,7 @@ runs:
       run: |
         py=python3
         command -v "$py" >/dev/null 2>&1 || py=python
+        command -v "$py" >/dev/null 2>&1 || { echo "ci: failed: the image needs Python 3.11, bash and git"; exit 1; }
         if [ -n "$INPUT_ASSERT_PASS" ]; then
           exec "$py" "$ACTION_PATH/bin/ci" --assert-pass "$INPUT_ASSERT_PASS"
         fi

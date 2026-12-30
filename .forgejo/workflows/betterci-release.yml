@@ -6,14 +6,10 @@ on:
         type: string
         required: false
         default: '["linux"]'
-      registry:
-        type: string
-        required: false
-        default: ""
       linux_runner:
         type: string
         required: false
-        default: "linux-ci"
+        default: "ubuntu-latest"
       macos_runner:
         type: string
         required: false
@@ -22,10 +18,6 @@ on:
         type: string
         required: false
         default: "windows-latest"
-      android_runner:
-        type: string
-        required: false
-        default: "linux-ci"
   workflow_dispatch:
     inputs:
       targets:
@@ -33,12 +25,40 @@ on:
         required: false
         default: '["linux"]'
 jobs:
+  tools:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.run.outputs.image }}
+    steps:
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        with:
+          command: tools
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@v1
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@v1
+        with:
+          retryable: ${{ runner.temp }}/verdict.json
   build:
+    needs: tools
     strategy:
       fail-fast: false
       matrix:
         target: ${{ fromJSON(inputs.targets) }}
-    runs-on: ${{ matrix.target == 'macos' && (inputs.macos_runner || 'macos-15') || matrix.target == 'windows' && (inputs.windows_runner || 'windows-latest') || matrix.target == 'android' && (inputs.android_runner || 'linux-ci') || inputs.linux_runner || 'linux-ci' }}
+    runs-on: ${{ matrix.target == 'macos' && (inputs.macos_runner || 'macos-15') || matrix.target == 'windows' && (inputs.windows_runner || 'windows-latest') || inputs.linux_runner || 'ubuntu-latest' }}
+    container:
+      image: ${{ matrix.target != 'macos' && matrix.target != 'windows' && needs.tools.outputs.image || '' }}
     steps:
       - name: build
         uses: you-had-one-job/betterci@v1
@@ -48,8 +68,7 @@ jobs:
         with:
           command: release build
           target: ${{ matrix.target != 'linux' && matrix.target || '' }}
-          mode: ${{ (matrix.target == 'macos' || matrix.target == 'windows') && 'native' || 'container' }}
-          registry: ${{ inputs.registry }}
+          mode: ${{ (matrix.target == 'macos' || matrix.target == 'windows') && 'native' || 'job' }}
       - name: upload-dist
         uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
@@ -57,8 +76,10 @@ jobs:
           path: ${{ runner.temp }}/dist
           if-no-files-found: error
   verify:
-    needs: build
-    runs-on: ${{ inputs.linux_runner || 'linux-ci' }}
+    needs: [tools, build]
+    runs-on: ${{ inputs.linux_runner || 'ubuntu-latest' }}
+    container:
+      image: ${{ needs.tools.outputs.image }}
     steps:
       - name: download-dist
         uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
@@ -91,8 +112,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           command: release verify
-          mode: container
-          registry: ${{ inputs.registry }}
+          mode: job
       - name: upload-verified
         uses: https://code.forgejo.org/forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
@@ -102,7 +122,7 @@ jobs:
   publish:
     needs: verify
     if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ${{ inputs.linux_runner || 'linux-ci' }}
+    runs-on: ${{ inputs.linux_runner || 'ubuntu-latest' }}
     steps:
       - name: checkout
         uses: https://code.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -180,6 +200,17 @@ jobs:
             fi
             curl -sf -X POST -H "Authorization: token ${GITHUB_TOKEN}" -F "attachment=@${f}" "${api}/${rel_id}/assets?name=${bn}" >/dev/null
           done
+  publish-hook:
+    needs: [tools, publish]
+    runs-on: ${{ inputs.linux_runner || 'ubuntu-latest' }}
+    container:
+      image: ${{ needs.tools.outputs.image }}
+    steps:
+      - name: download-verified
+        uses: https://code.forgejo.org/forgejo/download-artifact@769f970437aa3291b13f35dc23fc87967d7fb19f # v7
+        with:
+          name: verified-dist
+          path: ${{ runner.temp }}/dist
       - name: publish-hook
         uses: you-had-one-job/betterci@v1
         env:
@@ -189,5 +220,4 @@ jobs:
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         with:
           command: release publish
-          mode: container
-          registry: ${{ inputs.registry }}
+          mode: job
