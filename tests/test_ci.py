@@ -177,6 +177,7 @@ if args[0] == "image" and args[1] == "inspect":
     print("sha256:abcdef1234567890")
     sys.exit(0)
 if args[0] == "pull":
+    assert args[1] == "-q" and len(args) == 3, args  # podman 4 has no --policy
     if mode == "pull_missing":
         print("Error: manifest unknown", file=sys.stderr); sys.exit(125)
     if mode == "auth_fallback":

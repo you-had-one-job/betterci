@@ -507,16 +507,6 @@ def get_image(engine: str, ref: str, registry: str | None) -> tuple[str, str]:
         r = engine_cmd(engine, "image", "inspect", "-f", "{{.Id}}", ref)
         return (r.stdout.strip(), "") if r.returncode == 0 and r.stdout.strip() else ("", "missing")
 
-    if engine == "podman":
-        r = engine_cmd(engine, "pull", "-q", "--policy", "newer", ref)
-        if r.returncode == 0 and r.stdout.strip():
-            return r.stdout.strip(), ""
-        if MISSING_IMG_RE.search(r.stderr):
-            return "", "missing"
-        if AUTH_ERR_RE.search(r.stderr):
-            return "", "auth"
-        return "", "net:" + r.stderr.strip()[-300:]
-
     r = engine_cmd(engine, "image", "inspect", "-f", "{{.Id}}", ref)
     if r.returncode == 0 and r.stdout.strip():
         return r.stdout.strip(), ""
