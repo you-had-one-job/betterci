@@ -79,9 +79,6 @@ def scan(repo: str, config: str, base: str, head: str) -> list[str]:
     """Say where each match is, without saying what it is."""
     outgoing = f"{base}..{head}" if base else head
     commits = git(repo, "rev-list", outgoing).split()
-    if not commits:
-        return []
-
     merges = set(git(repo, "rev-list", "--merges", outgoing).split())
     lines: list[tuple[str, str]] = []  # (where it is, the text)
 
@@ -102,7 +99,7 @@ def scan(repo: str, config: str, base: str, head: str) -> list[str]:
     for hit in gitleaks(repo, config, "stdin", text="".join(f"{t}\n" for _, t in lines)):
         found.append(f"{lines[hit['StartLine'] - 1][0]} [rule {hit['RuleID']}]")
     names_hit = any(f.startswith(("a file name", "merge")) for f in found)
-    for hit in gitleaks(repo, config, "git", f"--log-opts={outgoing}", repo):
+    for hit in gitleaks(repo, config, "git", f"--log-opts={outgoing}", repo) if commits else []:
         file = "a file" if names_hit else f"{hit['File']}:{hit['StartLine']}"
         found.append(f"{file} in commit {hit['Commit'][:12]} [rule {hit['RuleID']}]")
     return list(dict.fromkeys(found))

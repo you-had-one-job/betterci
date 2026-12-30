@@ -172,6 +172,10 @@ class TestDenylistCheck(unittest.TestCase):
             init_repo(d4)
             git(d4, "tag", "-a", "v1.0", "-m", "contains SECRET_TOKEN")
             self.assertEqual(self._scan(d4, SAMPLE_TOML).returncode, 1)
+            # A tag on a commit that an earlier scan passed.
+            self.assertEqual(self._scan(d4, SAMPLE_TOML, base="HEAD").returncode, 1)
+            git(d4, "tag", "-d", "v1.0")
+            self.assertEqual(self._scan(d4, SAMPLE_TOML, base="HEAD").returncode, 0)
 
 
 if __name__ == "__main__":
