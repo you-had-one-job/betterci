@@ -317,6 +317,31 @@ class TestLander(unittest.TestCase):
                 self.assertTrue(mrepo.prs[2]["merged"])
                 self.assertFalse(mrepo.prs[1]["merged"])
 
+    def test_a_held_or_upstream_pr_that_cant_start_does_not_stop_the_others(self):
+        for base in ("main", "upstream/a"):
+            with self.subTest(base), tempfile.TemporaryDirectory() as tmp:
+                srv = MockForgeServer(tmp)
+                mrepo, work, repo, _ = make_repo(srv, tmp)
+                for b in ("upstream/a", "upstream/b"):
+                    clone_and_commit(work, mrepo.bare_dir, b, {"u.txt": "0\n"}, "up", base="main")
+                clone_and_commit(work, mrepo.bare_dir, "stuck", {"s.txt": "1\n"}, "s", base=base)
+                clone_and_commit(work, mrepo.bare_dir, "fine", {"f.txt": "1\n"}, "f", base="upstream/b")
+                mrepo.create_pr("stuck", base, "stuck", labels=["hold"] if base == "main" else [])
+                fine = mrepo.create_pr("fine", "upstream/b", "fine")
+                mrepo.on_dispatch = lambda *_: [{"name": "check", "status": "success", "steps": steps("run", "verify")}]
+                real = repo.client.api
+
+                def api(method, path, *a, **kw):
+                    if path.endswith("/dispatches") and a[0]["ref"] == "lander/1":
+                        raise lander.Refused("500 yaml")
+                    return real(method, path, *a, **kw)
+
+                with mock.patch.object(repo.client, "api", api):
+                    for _ in range(3):
+                        repo.step()
+                self.assertEqual(mrepo.ref_sha("refs/heads/upstream/b"), fine["head"]["sha"])
+                self.assertIn("Trying again", mrepo.statuses[mrepo.prs[1]["head"]["sha"]][-1]["description"])
+
     def test_hold_added_at_the_last_moment_and_retry_after_hold(self):
         with tempfile.TemporaryDirectory() as tmp:
             srv = MockForgeServer(tmp)

@@ -911,7 +911,10 @@ class Repo:
 
         line, held = self._partition_prs(prs, heads, base_ref)
         for hpr in held:
-            self._check_held(hpr, tip, base_ref, heads)
+            try:
+                self._check_held(hpr, tip, base_ref, heads)
+            except Refused as e:
+                self.say(hpr, f"held; couldn't check it: {e}. Trying again", "warning")
 
         ahead: list[dict] = []
         ahead_heads: dict[str, str] = {}
@@ -1052,7 +1055,12 @@ class Repo:
             info = self.check(pr["sha"])
             state, run = info["state"], info["run"]
             if state in ("none", "cut"):
-                if why := self.start(str(pr["number"]), pr["sha"], info, heads):
+                try:
+                    why = self.start(str(pr["number"]), pr["sha"], info, heads)
+                except Refused as e:
+                    self.say(pr, f"couldn't start its check: {e}. Trying again", run=run)
+                    continue
+                if why:
                     self.say(pr, why, "failure", run=run)
                     continue
                 state = "busy"
