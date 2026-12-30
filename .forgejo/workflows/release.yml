@@ -1,0 +1,25 @@
+# The mirror also takes the tag to GitHub, where .github/workflows/release.yml publishes the files.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+jobs:
+  move-major-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: |
+          set -euo pipefail
+          major="${GITHUB_REF_NAME%%.*}"
+          newest="$(git tag --list "$major.*" --sort=-v:refname | grep -m1 -xE 'v[0-9]+\.[0-9]+\.[0-9]+' || true)"
+          if [ "$newest" != "$GITHUB_REF_NAME" ]; then
+            echo "$major stays: the newest release is ${newest:-none}"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "$GITHUB_REF_NAME isn't on main" >&2
+            exit 1
+          fi
+          git push origin "+$GITHUB_SHA:refs/tags/$major"
