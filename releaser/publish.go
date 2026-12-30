@@ -57,7 +57,7 @@ func newPublisher(to place, keyText, roots string) (*publisher, error) {
 func versioned(name, role string) (int64, bool) {
 	n, ok := strings.CutSuffix(name, "."+role+".json")
 	v, err := strconv.ParseInt(n, 10, 64)
-	return v, ok && err == nil && v <= maxList
+	return v, ok && err == nil && v > 0 && v <= maxList
 }
 
 // newest returns the newest list signed by the current key, and the highest
@@ -333,6 +333,9 @@ func (p *publisher) publish(version, dist string) error {
 			p.say("%s is already published; checking its files", version)
 			return false, p.upload(version, files)
 		}
+		if slices.Contains(withdrawn(t), any(version)) {
+			return false, fmt.Errorf("%s was withdrawn; use a new version", version)
+		}
 		if err := p.upload(version, files); err != nil {
 			return false, err
 		}
@@ -391,6 +394,12 @@ func (p *publisher) upload(version string, files map[string][]byte) error {
 	return nil
 }
 
+// withdrawn names the versions that may not come back. TUF readers ignore the field.
+func withdrawn(t *targetsMeta) []any {
+	v, _ := t.Signed.UnrecognizedFields["withdrawn"].([]any)
+	return v
+}
+
 // withdraw takes a version off the list, so the one before is current again.
 func (p *publisher) withdraw(version string) error {
 	n := 0
@@ -401,6 +410,12 @@ func (p *publisher) withdraw(version string) error {
 				delete(t.Signed.Targets, name)
 				n++
 			}
+		}
+		if n > 0 {
+			if t.Signed.UnrecognizedFields == nil {
+				t.Signed.UnrecognizedFields = map[string]any{}
+			}
+			t.Signed.UnrecognizedFields["withdrawn"] = append(withdrawn(t), version)
 		}
 		return n > 0, nil // with nothing to do, this still finishes a job that died
 	})

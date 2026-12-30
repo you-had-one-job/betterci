@@ -55,6 +55,6 @@ On Forgejo, use `.forgejo` in place of `.github`. GitHub turns schedules off in 
 
 - `releaser init -keys <folder>` makes the release key, two root keys and the first root file. Commit the root file. Keep the root keys out of CI.
 - `releaser publish` signs the files in `$CI_DIST` and publishes them as `$GITHUB_REF_NAME`. A published version never changes: publishing it again only repairs its files.
-- `releaser withdraw <version>` takes a version off the list.
+- `releaser withdraw <version>` takes a version off the list. That version can't be published again; use a new one.
 - `releaser renew` signs the list again when it has less than half a year left. A list lasts a year.
 - `releaser rotate -root-key <file> -release-key <new file>` replaces a lost or stolen release key. Either root key works. The list then starts empty.

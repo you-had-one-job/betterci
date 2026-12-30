@@ -685,6 +685,20 @@ func TestWithdrawingAgainFinishesTheJob(t *testing.T) {
 	})
 }
 
+func TestWithdrawnVersionStaysAway(t *testing.T) {
+	t.Parallel()
+	everyForge(t, func(w *world) {
+		w.publish("v1.0.0")
+		w.publish("v1.1.0")
+		w.ok(w.publisher().withdraw("v1.1.0"))
+		w.publish("v1.0.1") // the next list still remembers
+		w.fails(w.publisher().publish("v1.1.0", w.dist("other")), "was withdrawn")
+		w.publish("v1.1.1")
+		w.ok(w.update())
+		w.has("body v1.1.1")
+	})
+}
+
 func TestOldListsAreCleanedUp(t *testing.T) {
 	t.Parallel()
 	w := newWorld(t, "packages", false)
