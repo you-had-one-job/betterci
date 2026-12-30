@@ -60,3 +60,5 @@ jobs:
     uses: you-had-one-job/betterci/.github/workflows/betterci-release.yml@v1
     secrets: inherit
 ```
+
+If `ci.toml` has a `[releaser]` section, the release workflows also sign the files and publish them with [releaser](releaser.md).

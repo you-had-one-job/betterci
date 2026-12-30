@@ -2,7 +2,7 @@ name: betterci
 description: Run a project check, deploy, or release stage via you-had-one-job/betterci bin/ci.
 inputs:
   command:
-    description: Subcommand passed to ci (check, deploy, release build|verify|publish)
+    description: Subcommand passed to ci (check, deploy, release build|verify|publish), denylist-scan, or releaser publish|renew|withdraw
     required: false
     default: check
   target:
@@ -54,6 +54,11 @@ runs:
         fi
         if [ "$INPUT_COMMAND" = "denylist-scan" ]; then
           exec "$py" "$ACTION_PATH/bin/denylist-scan" --verdict "$INPUT_VERDICT_FILE"
+        fi
+        if [ "${INPUT_COMMAND%% *}" = "releaser" ]; then
+          CGO_ENABLED=0 go build -C "$ACTION_PATH/releaser" -o "$RUNNER_TEMP/releaser" .
+          # shellcheck disable=SC2086
+          exec "$RUNNER_TEMP/releaser" ${INPUT_COMMAND#releaser }
         fi
         args=()
         if [ -n "$INPUT_VERDICT_FILE" ]; then

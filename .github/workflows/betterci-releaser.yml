@@ -1,0 +1,38 @@
+name: betterci-releaser
+on:
+  workflow_call:
+    inputs:
+      withdraw:
+        description: A version to take back. Empty renews the list of releases.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      RELEASER_KEY:
+        required: true
+      RELEASER_TOKEN:
+        required: false
+      RELEASER_TO:
+        required: false
+jobs:
+  releaser:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.5
+          cache: false
+      - name: releaser
+        uses: you-had-one-job/betterci@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASER_KEY: ${{ secrets.RELEASER_KEY }}
+          RELEASER_TOKEN: ${{ secrets.RELEASER_TOKEN }}
+          RELEASER_TO: ${{ secrets.RELEASER_TO }}
+        with:
+          command: ${{ inputs.withdraw && format('releaser withdraw {0}', inputs.withdraw) || 'releaser renew' }}

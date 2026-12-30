@@ -23,6 +23,35 @@ For GitHub, serve Pages from the branch `gh-pages`. `releaser` makes the branch 
 | `RELEASER_TOKEN` | Writes to a package repository. GitHub uses the job's own `GITHUB_TOKEN` |
 | `RELEASER_TO` | Replaces `to`, so a public project can keep a private address out of `ci.toml` |
 
+## In a release
+
+`betterci-release.yml` runs `releaser publish` when `ci.toml` has a `[releaser]` section. On GitHub, add `pages: write` to the permissions of the workflow that calls it. On Forgejo, the files go to the package repository and there is no release page.
+
+Add a second workflow that keeps the list from running out, and can take a version back:
+
+```yaml
+name: releaser
+on:
+  schedule:
+    - cron: "17 5 1 * *"
+  workflow_dispatch:
+    inputs:
+      withdraw:
+        description: A version to take back. Empty renews the list.
+        type: string
+permissions:    # GitHub only
+  contents: write
+  pages: write
+jobs:
+  releaser:
+    uses: you-had-one-job/betterci/.github/workflows/betterci-releaser.yml@v1
+    with:
+      withdraw: ${{ inputs.withdraw }}
+    secrets: inherit
+```
+
+On Forgejo, use `.forgejo` in place of `.github`. GitHub turns schedules off in a public project after 60 days without activity, so a project that is quiet for longer has to turn it on again, or make a release, before its list runs out.
+
 ## Commands
 
 - `releaser init -keys <folder>` makes the release key, two root keys and the first root file. Commit the root file. Keep the root keys out of CI.

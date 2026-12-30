@@ -15,6 +15,12 @@ on:
         required: false
       GPG_PASSPHRASE:
         required: false
+      RELEASER_KEY:
+        required: false
+      RELEASER_TOKEN:
+        required: false
+      RELEASER_TO:
+        required: false
 jobs:
   build:
     strategy:
@@ -87,16 +93,39 @@ jobs:
     needs: verify
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      packages: write
+    # Permissions come from the caller: asking here for pages would stop projects that don't grant it.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: verified-dist
           path: ${{ runner.temp }}/dist
-      - name: verify-checksums-and-sign
+      - name: verify-checksums
+        id: releaser
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          (cd "$CI_DIST" && sha256sum -c SHA256SUMS)
+          if grep -qs '^\[releaser\]' ci.toml; then echo "on=true" >> "$GITHUB_OUTPUT"; fi
+      - name: setup-go
+        if: steps.releaser.outputs.on == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.5
+          cache: false
+      - name: releaser
+        if: steps.releaser.outputs.on == 'true'
+        uses: you-had-one-job/betterci@v1
+        env:
+          CI_DIST: ${{ runner.temp }}/dist
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASER_KEY: ${{ secrets.RELEASER_KEY }}
+          RELEASER_TOKEN: ${{ secrets.RELEASER_TOKEN }}
+          RELEASER_TO: ${{ secrets.RELEASER_TO }}
+        with:
+          command: releaser publish
+      - name: sign-checksums
         env:
           CI_DIST: ${{ runner.temp }}/dist
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
@@ -104,7 +133,6 @@ jobs:
         run: |
           set -euo pipefail
           cd "$CI_DIST"
-          sha256sum -c SHA256SUMS
           if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
             GNUPGHOME="$(mktemp -d)"
             export GNUPGHOME
@@ -117,12 +145,18 @@ jobs:
         env:
           CI_DIST: ${{ runner.temp }}/dist
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNED: ${{ steps.releaser.outputs.on }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$CI_DIST"/* --clobber
-          else
+          if ! have="$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' 2>/dev/null)"; then
             gh release create "$GITHUB_REF_NAME" "$CI_DIST"/* --title "$GITHUB_REF_NAME" --generate-notes
+          elif [ "$SIGNED" = true ]; then
+            # Never replace a file releaser has signed.
+            for f in "$CI_DIST"/*; do
+              grep -qxF "$(basename "$f")" <<< "$have" || gh release upload "$GITHUB_REF_NAME" "$f"
+            done
+          else
+            gh release upload "$GITHUB_REF_NAME" "$CI_DIST"/* --clobber
           fi
       - uses: you-had-one-job/betterci@v1
         env:
