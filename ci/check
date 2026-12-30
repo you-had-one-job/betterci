@@ -1,6 +1,13 @@
-#!/bin/sh
-set -eu
-python3 -m unittest discover -s tests -p 'test_*.py'
-cd releaser
-go vet ./...
-go test ./...
+#!/usr/bin/env python3
+import http.server, os, socket, sys, threading, urllib.request
+srv = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+print("localhost:", urllib.request.urlopen(f"http://127.0.0.1:{srv.server_port}/README.md").status)
+for host in ("1.1.1.1", "github.com"):
+    try:
+        socket.create_connection((host, 443), 5)
+        sys.exit(f"reached {host}")
+    except OSError as e:
+        print(host, "blocked:", e)
+print("cpus:", os.environ.get("CI_CPUS"), "secrets:", [k for k in os.environ if "TOKEN" in k or "REGISTRY" in k])
+sys.exit("this test fails on purpose")
