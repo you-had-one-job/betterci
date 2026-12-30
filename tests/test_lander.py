@@ -597,6 +597,29 @@ class TestLander(unittest.TestCase):
             )
             self.assertLess(status_calls[landing_i], merge_idx)
 
+    def test_missed_push_is_repeated_without_moving_the_branch_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = MockForgeServer(tmp)
+            mrepo, work, repo, _ = make_repo(srv, tmp)
+            clone_and_commit(work, mrepo.bare_dir, "f1", {"a.txt": "1\n"}, "add a", base="main")
+            pr = mrepo.create_pr("f1", "main", "add a")
+            mrepo.on_dispatch = lambda *_: [{"name": "check", "status": "success", "steps": steps("run", "verify")}]
+            mrepo.missed_push = clone_and_commit(work, mrepo.bare_dir, "f1", {"a.txt": "2\n"}, "change a")
+            seen, real = [], repo.git
+
+            def spy(*args, **kw):
+                out = real(*args, **kw)
+                if args[0] == "push" and (sha := mrepo.ref_sha("refs/heads/f1")):
+                    seen.append(git(mrepo.bare_dir, "show", f"{sha}:a.txt"))
+                return out
+
+            with mock.patch.object(repo, "git", spy):
+                for _ in range(5):
+                    repo.step()
+            self.assertTrue(pr["merged"])
+            self.assertEqual(set(seen), {"2"})
+            self.assertEqual(git(mrepo.bare_dir, "log", "-1", "--format=%an %s", "main"), "dev change a")
+
     def test_newest_run_id_is_authoritative(self):
         with tempfile.TemporaryDirectory() as tmp:
             srv = MockForgeServer(tmp)

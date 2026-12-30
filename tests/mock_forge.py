@@ -73,6 +73,7 @@ class MockRepo:
         self.retargets: list[tuple[int, str]] = []
         self.lock = threading.Lock()
         self.crash_after_merge_push = False
+        self.missed_push = ""
 
     def ref_sha(self, ref: str) -> str | None:
         # Read the file: a git process for each ref took most of the tests' time.
@@ -87,7 +88,7 @@ class MockRepo:
             sha = self.ref_sha(f"refs/heads/{pr['head']['ref']}")
             if pr["state"] == "open" and sha:
                 pr["head"]["sha"] = sha
-                if self.ref_sha(f"refs/pull/{n}/head") != sha:
+                if sha != self.missed_push and self.ref_sha(f"refs/pull/{n}/head") != sha:
                     git(self.bare_dir, "update-ref", f"refs/pull/{n}/head", sha)
 
     def create_pr(self, head: str, base: str, title: str, body: str = "", labels=()):

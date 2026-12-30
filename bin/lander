@@ -1153,10 +1153,10 @@ class Repo:
                 if protected:
                     self.say(pr, f"refusing to force-push protected branch {head_branch}", "error", run=run)
                     return False
-                print(f"{self.name} #{pr['number']}: forge missed last push to branch, repeating it", flush=True)
-                self.git("fetch", "-q", self.url, known)
-                for a, b in ((new, known), (known, new)):
-                    self.git("push", "-q", f"--force-with-lease={ref}:{a}", self.url, f"{b}:{ref}")
+                # The same commit can't be pushed twice, and moving the branch back first could lose it.
+                print(f"{self.name} #{pr['number']}: forge missed last push to branch, pushing a copy", flush=True)
+                self.git("push", "-q", f"--force-with-lease={ref}:{new}", self.url, f"{self._copy(new)}:{ref}")
+                return False
 
         del_branch = self.cfg.delete_branch_after_merge and not protected
         has_stacked = self._has_stacked_prs(pr, open_prs)
@@ -1168,6 +1168,13 @@ class Repo:
         self.say(pr, "landed", "success", sha=new, run=run)
         self._wake_blocked_repos(pr["number"])
         return True
+
+    def _copy(self, sha: str) -> str:
+        """Write the same commit under another name, by making it a second younger."""
+        head, _, body = self.git("cat-file", "commit", sha, data=b"").partition(b"\n\n")
+        head = re.sub(rb"(?m)^gpgsig\S* .*\n(?: .*\n)*", b"", head + b"\n")
+        head = re.sub(rb"(?m)^(committer .* )(\d+)( \S+)$", lambda m: m[1] + b"%d" % (int(m[2]) + 1) + m[3], head)
+        return self.git("hash-object", "-t", "commit", "-w", "--stdin", data=head + b"\n" + body).decode().strip()
 
     def merge(self, pr: dict, how: dict, *, delete_branch: bool = True):
         why = Refused("merge failed")
