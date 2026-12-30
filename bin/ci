@@ -533,10 +533,10 @@ def ensure_tools(engine: str, root: str, repo_key: str, src: str, cfg: dict) -> 
 
     tag = f"{image_key(src, cfg['image'], cfg['inputs'])}-{platform.machine()}"
     ref = f"{registry or 'localhost'}/tools:{tag}"
-    record_image_use(engine, root, repo_key, tag, ref, prune=bool(registry))
 
     image, err = get_image(engine, ref, registry)
     if image:
+        record_image_use(engine, root, repo_key, tag, ref, prune=bool(registry))
         return image, None, ""
     if err.startswith("net:"):
         return "", "no_result", f"could not download tools: {err[4:]}"
@@ -548,6 +548,7 @@ def ensure_tools(engine: str, root: str, repo_key: str, src: str, cfg: dict) -> 
     try:
         image, err = get_image(engine, ref, None if err == "auth" else registry)
         if image:
+            record_image_use(engine, root, repo_key, tag, ref, prune=bool(registry))
             return image, None, ""
         say(f"building tools from {cfg['image']}")
         with tempfile.NamedTemporaryFile("r", dir=root) as iid:
