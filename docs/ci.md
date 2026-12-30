@@ -79,4 +79,6 @@ jobs:
     secrets: inherit
 ```
 
+`build`, `verify` and `publish` find the tag in `GITHUB_REF_NAME` and the commit in `GITHUB_SHA`, on both forges. Put their files in `$CI_DIST`. Only `publish` sees the tokens.
+
 If `ci.toml` has a `[releaser]` section, the release workflows also sign the files and publish them with [releaser](releaser.md).
