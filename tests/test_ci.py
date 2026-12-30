@@ -253,6 +253,15 @@ sys.exit(0)
             self.assertEqual(run_ci(repo, {**base_env, "FAKE_MODE": "net_err"}).returncode, 75)
             self.assertEqual(run_ci(repo, {**base_env, "CI_REGISTRY": "ghcr.io/org", "FAKE_MODE": "auth_fallback"}).returncode, 0)
 
+            with open(os.path.join(repo, "ci.toml"), "a", encoding="utf-8") as f:
+                f.write('[release]\nbuild = "true"\n')
+            tag = {**base_env, "GITHUB_REF_NAME": "v1.2.3", "GITHUB_TOKEN": "hidden", "CI_DIST": os.path.join(tmp, "dist")}
+            self.assertEqual(run_ci(repo, tag, "release", "build").returncode, 0)
+            with open(argv_log, encoding="utf-8") as f:
+                run_args = json.load(f)
+            self.assertIn("GITHUB_REF_NAME", run_args)
+            self.assertNotIn("GITHUB_TOKEN", run_args)
+
     def test_tools_publishes_only_a_missing_image_and_hides_the_token(self):
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir, log, repo = (os.path.join(tmp, n) for n in ("bin", "log", "proj"))

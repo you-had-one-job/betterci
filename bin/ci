@@ -630,12 +630,14 @@ def run_container(
         os.makedirs(dist_dir, exist_ok=True)
         opts += ["-v", f"{dist_dir}:/ci/dist", "-e", "CI_DIST=/ci/dist"]
     child_env = dict(os.environ)
+    passed = ["GITHUB_REF_NAME", "GITHUB_SHA"] if dist_dir or keep_publish_env else []
     if keep_publish_env:
-        for k in ("GITHUB_TOKEN", "REGISTRY_USER", "REGISTRY_TOKEN", "DEPLOY_TOKEN", "DEPLOY_ENV", "GITHUB_REF_NAME", "GITHUB_SHA"):
-            if v := env(k):
-                # Pass by variable name so secret values never appear in process argv.
-                opts += ["-e", k]
-                child_env[k] = v
+        passed += ["GITHUB_TOKEN", "REGISTRY_USER", "REGISTRY_TOKEN", "DEPLOY_TOKEN", "DEPLOY_ENV"]
+    for k in passed:
+        if v := env(k):
+            # Pass by variable name so secret values never appear in process argv.
+            opts += ["-e", k]
+            child_env[k] = v
     extra = env("CI_RUN_ARGS", "").split()
 
     argv = [
