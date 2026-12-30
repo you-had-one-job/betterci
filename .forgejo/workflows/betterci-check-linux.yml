@@ -9,11 +9,7 @@ on:
       runner_label:
         type: string
         required: false
-        default: "linux-ci"
-      registry:
-        type: string
-        required: false
-        default: ""
+        default: "ubuntu-latest"
   workflow_dispatch:
     inputs:
       target:
@@ -21,8 +17,37 @@ on:
         required: false
         default: ""
 jobs:
+  tools:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.run.outputs.image }}
+    steps:
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        with:
+          command: tools
+          target: ${{ inputs.target }}
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@v1
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@v1
+        with:
+          retryable: ${{ runner.temp }}/verdict.json
   check:
-    runs-on: ${{ inputs.runner_label || 'linux-ci' }}
+    needs: tools
+    runs-on: ${{ inputs.runner_label || 'ubuntu-latest' }}
+    container:
+      image: ${{ needs.tools.outputs.image }}
     steps:
       - name: run
         id: run
@@ -32,8 +57,7 @@ jobs:
         with:
           command: check
           target: ${{ inputs.target }}
-          mode: container
-          registry: ${{ inputs.registry }}
+          mode: job
           verdict_file: ${{ runner.temp }}/verdict.json
       - name: verify
         if: steps.run.outcome == 'success'

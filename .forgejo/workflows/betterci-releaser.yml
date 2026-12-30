@@ -10,11 +10,11 @@ on:
       linux_runner:
         type: string
         required: false
-        default: "linux-ci"
+        default: "ubuntu-latest"
   workflow_dispatch:
 jobs:
   releaser:
-    runs-on: ${{ inputs.linux_runner || 'linux-ci' }}
+    runs-on: ${{ inputs.linux_runner || 'ubuntu-latest' }}
     steps:
       - name: checkout
         uses: https://code.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

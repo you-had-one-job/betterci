@@ -15,7 +15,7 @@ The tools in `bin/` need Python 3.11 and nothing else, except: `lander` needs gi
 ## Layout
 
 - `bin/ci`, `bin/denylist-scan`, `bin/lander` — core executables
-- `.forgejo/workflows/betterci-*.yml` — reusable Forgejo workflows (`betterci-check-{linux,macos,windows,docker,android,denylist,image}.yml`, `betterci-deploy.yml`, `betterci-release.yml`)
+- `.forgejo/workflows/betterci-*.yml` — reusable Forgejo workflows (`betterci-check-{linux,macos,windows,denylist}.yml`, `betterci-deploy.yml`, `betterci-release.yml`)
 - `.github/workflows/betterci-*.yml` — reusable GitHub workflows (`betterci-check-{linux,macos,windows}.yml`, `betterci-release.yml`)
 - `action.yml` — composite Action invoking `bin/ci` and `bin/denylist-scan` without host installation
 - `releaser/` — signs and publishes releases
