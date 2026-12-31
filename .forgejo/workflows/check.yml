@@ -2,13 +2,9 @@ name: check
 on:
   workflow_dispatch:
 jobs:
-  linux:
-    uses: ./.forgejo/workflows/betterci-check-linux.yml
+  check:
+    uses: ./.forgejo/workflows/betterci-check.yml
     secrets: inherit
-  macos:
-    uses: ./.forgejo/workflows/betterci-check-macos.yml
-    with:
-      target: macos
   denylist:
     uses: ./.forgejo/workflows/betterci-check-denylist.yml
     secrets: inherit

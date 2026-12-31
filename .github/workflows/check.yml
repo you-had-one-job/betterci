@@ -2,9 +2,5 @@ name: check
 on:
   pull_request:
 jobs:
-  linux:
-    uses: ./.github/workflows/betterci-check-linux.yml
-  macos:
-    uses: ./.github/workflows/betterci-check-macos.yml
-    with:
-      target: macos
+  check:
+    uses: ./.github/workflows/betterci-check.yml
