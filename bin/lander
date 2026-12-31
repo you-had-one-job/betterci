@@ -1236,6 +1236,11 @@ class Repo:
                 if protected:
                     self.say(pr, f"refusing to force-push protected branch {head_branch}", "error", run=run)
                     return False
+                base = self.git("rev-parse", f"refs/heads/{pr['base']['ref']}")
+                ours = self.git("show", "-s", "--format=%s", new) == f"Merge PR #{pr['number']}"
+                if not ours and self.should_preserve_commits(pr, base, new):
+                    self.say(pr, "the forge missed the last push, and these commits must keep their ids. Push a new commit", "failure", run=run)
+                    return False
                 # The same commit can't be pushed twice, and moving the branch back first could lose it.
                 print(f"{self.name} #{pr['number']}: forge missed last push to branch, pushing a copy", flush=True)
                 self.git("push", "-q", f"--force-with-lease={ref}:{new}", self.url, f"{self._copy(new)}:{ref}")
