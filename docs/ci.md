@@ -18,8 +18,10 @@ fetch = "ci/fetch"   # optional, runs with network before check
 check = "ci/check"
 deploy = "ci/deploy" # optional, runs on main push workflows
 
-[targets.fast]
-timeout = 300
+[targets.mac] # a check of its own, beside the main one
+check = "ci/check-mac"
+runner = "macos-15"  # default "ubuntu-latest"
+paths = ["mac/**", "!**/*.md"] # start it only for changes here
 
 [release]
 build = "ci/release-build"     # writes artifacts into $CI_DIST
@@ -32,6 +34,7 @@ If `ci.toml` is absent and `ci/check` exists, `ci` runs `ci/check` with default 
 ## Commands
 
 - `ci [check [target]]` — run the project's check in an isolated box (Linux/macOS/Windows)
+- `ci plan` — choose the targets that a change affects, for a workflow to start
 - `ci tools [target]` — print the tools image, building and publishing it first if the registry lacks it
 - `ci deploy [target]` — run `[hooks].deploy`
 - `ci pr <n> [target]` — fetch `lander/<n>` and run the check on that commit
@@ -43,6 +46,26 @@ If `ci.toml` is absent and `ci/check` exists, `ci` runs `ci/check` with default 
 
 Linux defaults to `CI_MODE=container` (fail-closed: a missing Containerfile or unallowlisted mount exits `1`). macOS and Windows default to `CI_MODE=native`. Tool images are bounded per repo via `CI_MAX_IMAGES` (default `4`).
 
+## Targets
+
+One workflow starts every target that a pull request affects:
+
+```yaml
+name: check
+on:
+  workflow_dispatch: # lander starts it. On GitHub, use pull_request
+jobs:
+  check:
+    uses: you-had-one-job/betterci/.forgejo/workflows/betterci-check.yml@v1 # .github on GitHub
+    secrets: inherit
+```
+
+- Each target with its own `check` is a job. The check in `[hooks]` is one too, called `linux`. Without either, `ci/check` is.
+- A target with `paths` runs if the change touches one of them. `*` stops at a slash, `**` doesn't, and `!` leaves files out. A path that matches no file is an error.
+- It also runs if `ci.toml`, a workflow, its own scripts or its tools image change. On the default branch everything runs.
+- A change is compared with where it left the default branch, so it also counts pull requests queued ahead of it.
+- If nothing is affected, a job called `check (none)` passes.
+
 ## The tools image
 
 A check runs in the project's tools image with no network but localhost. What starts the container differs:
@@ -53,7 +76,7 @@ A check runs in the project's tools image with no network but localhost. What st
 | GitHub | `ci`, with the Docker on GitHub's machines |
 | A laptop | `ci`, with podman or docker |
 
-On Forgejo a `tools` job runs first. The image is named after a hash of the Containerfile and `inputs`, so it is only rebuilt when they change. The build sees no other file: one that is copied in but not listed fails it. Buildah does that, without a Docker service. Publishing one deletes the project's oldest, keeping ten.
+On Forgejo the `plan` job makes sure that it exists. The image is named after a hash of the Containerfile and `inputs`, so it is only rebuilt when they change. The build sees no other file: one that is copied in but not listed fails it. Buildah does that, without a Docker service. Publishing one deletes the project's oldest, keeping ten.
 
 - The image needs Python 3.11, bash and git. If the project also releases on Forgejo, it needs Node too, for the artifact actions.
 - Rebuilding needs the secrets `REGISTRY_USER` and `REGISTRY_TOKEN`, which can write packages. Pull requests from forks don't get them, so they can't change the tools. The build itself never sees them.
