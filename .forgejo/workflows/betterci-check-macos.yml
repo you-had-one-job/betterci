@@ -22,7 +22,7 @@ jobs:
     steps:
       - name: run
         id: run
-        uses: you-had-one-job/betterci@v1
+        uses: you-had-one-job/betterci@86f142c73e716863b02accc4499807a2c625fdca
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -32,11 +32,11 @@ jobs:
           verdict_file: ${{ runner.temp }}/verdict.json
       - name: verify
         if: steps.run.outcome == 'success'
-        uses: you-had-one-job/betterci@v1
+        uses: you-had-one-job/betterci@86f142c73e716863b02accc4499807a2c625fdca
         with:
           assert_pass: ${{ runner.temp }}/verdict.json
       - name: retryable
         if: failure()
-        uses: you-had-one-job/betterci@v1
+        uses: you-had-one-job/betterci@86f142c73e716863b02accc4499807a2c625fdca
         with:
           retryable: ${{ runner.temp }}/verdict.json
