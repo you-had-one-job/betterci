@@ -359,14 +359,17 @@ def forge_git_env(repo_url: str) -> dict[str, str]:
 
 
 def changed_files(src: str, direct_ci_fetch: bool) -> list[str] | None:
-    """The files that differ from where this commit left the default branch, or None if it is on that branch.
+    """The files that differ from where this commit left its target branch, or None if it is on that branch.
+
+    Only GitHub names the target. Elsewhere it is the default branch.
 
     Pull requests queued ahead of this one count too: more may run than needed, never less.
     """
     where, tip = os.getcwd(), "origin/HEAD"
     if direct_ci_fetch:
         url = forge_repo_url()
-        subprocess.run(["git", "-C", src, "fetch", "-q", "--no-tags", url, "HEAD"], env=forge_git_env(url), check=True)
+        onto = env("GITHUB_BASE_REF") or "HEAD"
+        subprocess.run(["git", "-C", src, "fetch", "-q", "--no-tags", url, onto], env=forge_git_env(url), check=True)
         where, tip = src, "FETCH_HEAD"
     base = subprocess.run(["git", "-C", where, "merge-base", tip, "HEAD"], capture_output=True, text=True).stdout.strip()
     if not base or (direct_ci_fetch and base == out("git", "-C", src, "rev-parse", "HEAD")):
@@ -385,15 +388,20 @@ def plan_targets(src: str, changed: list[str] | None) -> list[str]:
     picked = []
     for name in names:
         cfg = load_config(src, name)
+        if name == NO_TARGET:
+            raise ValueError(f"a target can't be called {NO_TARGET!r}")
+        if cfg["paths"] and all(p.startswith("!") for p in cfg["paths"]):
+            raise ValueError(f"target {name}: paths only leaves files out. Start it with '**' to cover the rest")
         for p in cfg["paths"]:
             # A misspelt path would quietly turn the check off.
             if not p.startswith("!") and not any(path_regex(p).fullmatch(f) for f in tracked):
                 raise ValueError(f"target {name}: no file matches {p!r}")
-        own = {"ci.toml", *(w.removeprefix("./") for h in ("check", "fetch") for w in parse_cmd(cfg[h]))}
+        own = ["ci.toml", ".forgejo/workflows", ".github/workflows", *(w for h in ("check", "fetch") for w in parse_cmd(cfg[h]))]
         if not runs_natively(cfg):
-            own.update(image_files(src, cfg["image"], cfg["inputs"]))
-        always = [".forgejo/workflows/**", ".github/workflows/**"]
-        if changed is None or not cfg["paths"] or any(f in own or covers(always, f) or covers(cfg["paths"], f) for f in changed):
+            own += [cfg["image"], *cfg["inputs"]]
+        # Folders end in a slash here, so that a file deleted from one counts too.
+        own = tuple("" if os.path.normpath(p) == "." else os.path.normpath(p) + "/" for p in own)
+        if changed is None or not cfg["paths"] or any((f + "/").startswith(own) or covers(cfg["paths"], f) for f in changed):
             picked.append(name)
     return picked
 

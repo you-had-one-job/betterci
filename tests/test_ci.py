@@ -650,6 +650,34 @@ timeout = 5
             self.assertEqual(rc, 1)
             self.assertIn("no file matches 'crate/gui/**'", err)
 
+    def test_paths_that_would_never_match_fail(self):
+        for old, new, want in (
+            ('"crates/gui/**", "!**/*.md"', '"!**/*.md"', "only leaves files out"),
+            ("[targets.gui]", "[targets.none]", "can't be called 'none'"),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as d:
+                rc, err = self.plan(d, self.TOML.replace(old, new), ["other"])
+                self.assertEqual(rc, 1)
+                self.assertIn(want, err)
+
+    def test_file_deleted_from_an_input_folder_counts(self):
+        ci = load_ci()
+        with tempfile.TemporaryDirectory() as d:
+            mk_repo(d, {**self.FILES, "ci.toml": self.TOML.replace("paths", 'inputs = ["deps"]\npaths', 1), "deps/a": ""})
+            self.assertEqual(ci.plan_targets(d, ["deps/gone"]), ["gui"])
+            self.assertEqual(ci.plan_targets(d, ["deps2/x"]), [])
+            with open(os.path.join(d, "ci.toml"), "w", encoding="utf-8") as f:
+                f.write(self.TOML.replace("paths", 'inputs = ["."]\npaths', 1))
+            self.assertEqual(ci.plan_targets(d, ["deps2/x"]), ["gui"])
+
+    def test_failed_fetch_is_no_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            v = os.path.join(d, "v.json")
+            r = run_ci(d, {"GITHUB_ACTIONS": "true", "GITHUB_SERVER_URL": "http://127.0.0.1:9", "GITHUB_REPOSITORY": "a/b",
+                           "GITHUB_SHA": "0" * 40, "CI_HOME": os.path.join(d, "home")}, "--verdict", v, "plan")
+            self.assertEqual(r.returncode, 75, r.stderr)
+            self.assertEqual(run_ci(d, {}, "--retryable", v).returncode, 0)
+
     def test_everything_runs_on_the_default_branch(self):
         ci = load_ci()
         with tempfile.TemporaryDirectory() as d:
