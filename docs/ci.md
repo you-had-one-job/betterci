@@ -56,8 +56,10 @@ on:
   workflow_dispatch: # lander starts it. On GitHub, use pull_request
 jobs:
   check:
-    uses: you-had-one-job/betterci/.forgejo/workflows/betterci-check.yml@v1 # .github on GitHub
-    secrets: inherit
+    uses: you-had-one-job/betterci/.github/workflows/betterci-check.yml@v1 # on Forgejo too
+    secrets: # on Forgejo, to publish the tools image
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
 ```
 
 - Each target with its own `check` is a job. The check in `[hooks]` is one too, called `linux`. Without either, `ci/check` is.

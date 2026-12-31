@@ -35,7 +35,7 @@ jobs:
     steps:
       - name: run
         id: run
-        uses: you-had-one-job/betterci@b2cf51c6fe435eff10df6933c7e60dcbae037295
+        uses: you-had-one-job/betterci@81e9a35a723109f1a3398066771b8cc60c8ae7f8
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
@@ -46,12 +46,12 @@ jobs:
           verdict_file: ${{ runner.temp }}/verdict.json
       - name: verify
         if: steps.run.outcome == 'success'
-        uses: you-had-one-job/betterci@b2cf51c6fe435eff10df6933c7e60dcbae037295
+        uses: you-had-one-job/betterci@81e9a35a723109f1a3398066771b8cc60c8ae7f8
         with:
           assert_pass: ${{ runner.temp }}/verdict.json
       - name: retryable
         if: failure()
-        uses: you-had-one-job/betterci@b2cf51c6fe435eff10df6933c7e60dcbae037295
+        uses: you-had-one-job/betterci@81e9a35a723109f1a3398066771b8cc60c8ae7f8
         with:
           retryable: ${{ runner.temp }}/verdict.json
   deploy:
@@ -78,7 +78,7 @@ jobs:
           PY
       - name: deploy
         id: deploy
-        uses: you-had-one-job/betterci@b2cf51c6fe435eff10df6933c7e60dcbae037295
+        uses: you-had-one-job/betterci@81e9a35a723109f1a3398066771b8cc60c8ae7f8
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
