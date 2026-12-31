@@ -26,7 +26,7 @@ jobs:
           go-version: 1.27.5
           cache: false
       - name: releaser
-        uses: you-had-one-job/betterci@8b3968ccbd45968442146f5b9ed1bae3239c113c
+        uses: you-had-one-job/betterci@b90f7177fa4dea223c2473ed31bb2b151542c4fd
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASER_KEY: ${{ secrets.RELEASER_KEY }}
