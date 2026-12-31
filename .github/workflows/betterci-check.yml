@@ -1,0 +1,41 @@
+name: betterci-check
+on:
+  workflow_call:
+    inputs:
+      registry:
+        type: string
+        required: false
+        default: ""
+permissions:
+  contents: read
+  packages: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.run.outputs.targets }}
+      rows: ${{ steps.run.outputs.rows }}
+    steps:
+      - id: run
+        uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          command: plan
+          mode: container
+  check:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    runs-on: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].runner }}
+    steps:
+      - uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          command: check
+          target: ${{ matrix.target }}
+          mode: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].mode }}
+          registry: ${{ inputs.registry }}

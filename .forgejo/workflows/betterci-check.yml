@@ -1,0 +1,61 @@
+name: betterci-check
+on:
+  workflow_call:
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.run.outputs.targets }}
+      rows: ${{ steps.run.outputs.rows }}
+    steps:
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        with:
+          command: plan
+          mode: job
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        with:
+          retryable: ${{ runner.temp }}/verdict.json
+  check:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    runs-on: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].runner }}
+    container:
+      image: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].image }}
+    steps:
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          command: check
+          target: ${{ matrix.target }}
+          mode: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].mode }}
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@7c340dd145236f6f1bd913a9d8f3e80093f95810
+        with:
+          retryable: ${{ runner.temp }}/verdict.json

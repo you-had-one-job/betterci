@@ -9,6 +9,8 @@ check = "ci/check"
 
 # The lander and the private-name check only run on Linux.
 [targets.macos]
+runner = "macos-15"
+paths = ["bin/ci", "tests/**", "action.yml"]
 check = "python3 -m unittest discover -s tests -p test_ci.py"
 
 [release]
