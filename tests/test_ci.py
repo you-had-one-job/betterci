@@ -685,13 +685,39 @@ timeout = 5
             mk_repo(repo, {**self.FILES, "ci.toml": self.TOML})
             self.assertEqual(ci.plan_targets(repo, None), ["gui", "mac"])
             with mock.patch.object(ci, "forge_repo_url", lambda: repo):
-                self.assertIsNone(ci.changed_files(repo, True))
+                self.assertEqual(ci.base_commit(repo, True), "")
+                self.assertIsNone(ci.changed_files(repo, ""))
+                main = ci.out("git", "-C", repo, "rev-parse", "HEAD")
                 subprocess.run(["git", "-C", repo, "branch", "-q", "pr"], check=True)
                 subprocess.run(["git", "clone", "-q", "-b", "pr", repo, repo + "2"], check=True)
                 with open(repo + "2/other", "w", encoding="utf-8") as f:
                     f.write("x")
                 subprocess.run(["git", "-C", repo + "2", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qam", "x"], check=True)
-                self.assertEqual(ci.changed_files(repo + "2", True), ["other"])
+                self.assertEqual(ci.base_commit(repo + "2", True), main)
+                self.assertEqual(ci.changed_files(repo + "2", main), ["other"])
+
+    def test_the_check_can_compare_with_its_base(self):
+        with tempfile.TemporaryDirectory() as d:
+            up, repo = os.path.join(d, "up"), os.path.join(d, "clone")
+            mk_repo(up, {"ci/check": '#!/bin/sh\ngit diff --name-only "$CI_BASE_SHA" HEAD\n', "a": "", "b": "", "c": ""})
+
+            def change(where, name):
+                with open(os.path.join(where, name), "w", encoding="utf-8") as f:
+                    f.write("x")
+                subprocess.run(["git", "-C", where, "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qam", name], check=True)
+
+            subprocess.run(["git", "clone", "-q", up, repo], check=True)
+            change(repo, "a")
+            subprocess.run(["git", "-C", up, "checkout", "-q", "-b", "lander/7"], check=True)
+            change(up, "b")
+            # The target branch has moved on since.
+            subprocess.run(["git", "-C", up, "checkout", "-q", "main"], check=True)
+            change(up, "c")
+            subprocess.run(["git", "-C", repo, "fetch", "-q"], check=True)
+            for args, want in ((["check"], "a\n"), (["pr", "7"], "b\n")):
+                with self.subTest(args):
+                    r = run_ci(repo, {"CI_HOME": os.path.join(d, "home"), "CI_MODE": "native", "CI_BASE_SHA": "wrong"}, *args)
+                    self.assertEqual((r.returncode, r.stdout), (0, want), r.stderr)
 
     def test_nothing_to_check_passes(self):
         with tempfile.TemporaryDirectory() as d:

@@ -358,21 +358,30 @@ def forge_git_env(repo_url: str) -> dict[str, str]:
     return e
 
 
-def changed_files(src: str, direct_ci_fetch: bool) -> list[str] | None:
-    """The files that differ from where this commit left its target branch, or None if it is on that branch.
+def base_commit(src: str, direct_ci_fetch: bool) -> str:
+    """Where this commit left its target branch, or "" if it is on that branch.
 
     Only GitHub names the target. Elsewhere it is the default branch.
-
-    Pull requests queued ahead of this one count too: more may run than needed, never less.
     """
-    where, tip = os.getcwd(), "origin/HEAD"
     if direct_ci_fetch:
         url = forge_repo_url()
         onto = env("GITHUB_BASE_REF") or "HEAD"
         subprocess.run(["git", "-C", src, "fetch", "-q", "--no-tags", url, onto], env=forge_git_env(url), check=True)
-        where, tip = src, "FETCH_HEAD"
-    base = subprocess.run(["git", "-C", where, "merge-base", tip, "HEAD"], capture_output=True, text=True).stdout.strip()
-    if not base or (direct_ci_fetch and base == out("git", "-C", src, "rev-parse", "HEAD")):
+        tip = out("git", "-C", src, "rev-parse", "FETCH_HEAD")
+    else:
+        tip = subprocess.run(["git", "rev-parse", "-q", "--verify", "origin/HEAD"], capture_output=True, text=True).stdout.strip()
+    if not tip:
+        return ""
+    base = subprocess.run(["git", "-C", src, "merge-base", tip, "HEAD"], capture_output=True, text=True).stdout.strip()
+    return "" if direct_ci_fetch and base == out("git", "-C", src, "rev-parse", "HEAD") else base
+
+
+def changed_files(src: str, base: str) -> list[str] | None:
+    """The files that differ from the base commit, or None without one.
+
+    Pull requests queued ahead of this one count too: more may run than needed, never less.
+    """
+    if not base:
         return None
     return [f for f in out("git", "-C", src, "diff", "--cached", "--name-only", "--no-renames", "-z", base).split("\0") if f]
 
@@ -752,8 +761,12 @@ def run_container(
     if dist_dir:
         os.makedirs(dist_dir, exist_ok=True)
         opts += ["-v", f"{dist_dir}:/ci/dist", "-e", "CI_DIST=/ci/dist"]
+    # With Docker the files belong to another user, and git refuses those.
+    opts += ["-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory", "-e", "GIT_CONFIG_VALUE_0=*"]
     child_env = dict(os.environ)
-    passed = ["GITHUB_REF_NAME", "GITHUB_SHA"] if dist_dir or keep_publish_env else []
+    passed = ["CI_BASE_SHA"]
+    if dist_dir or keep_publish_env:
+        passed += ["GITHUB_REF_NAME", "GITHUB_SHA"]
     if keep_publish_env:
         passed += ["GITHUB_TOKEN", "REGISTRY_USER", "REGISTRY_TOKEN", "DEPLOY_TOKEN", "DEPLOY_ENV"]
     for k in passed:
@@ -1256,6 +1269,15 @@ def main(argv: list[str]) -> int:
             return 75
 
         src = os.path.join(box, "src")
+        os.environ["CI_BASE_SHA"] = ""
+        if action in ("check", "plan", "pr"):
+            try:
+                os.environ["CI_BASE_SHA"] = base_commit(src, direct_ci_fetch)
+            except subprocess.CalledProcessError:
+                msg = "could not fetch the target branch"
+                write_verdict(verdict_path, "no_result", detail=msg, kind="fetch", retryable=True)
+                say(f"no result: {msg}. This is not a failed test")
+                return 75
         try:
             cfg = load_config(src, target=target)
         except (ValueError, tomllib.TOMLDecodeError) as e:
@@ -1273,7 +1295,7 @@ def main(argv: list[str]) -> int:
             image = ""
             if action == "plan":
                 try:
-                    kind, detail = cmd_plan(src, changed_files(src, direct_ci_fetch), env("CI_MODE") or "container")
+                    kind, detail = cmd_plan(src, changed_files(src, env("CI_BASE_SHA", "")), env("CI_MODE") or "container")
                 except ValueError as e:
                     kind, detail = "fail", f"invalid ci.toml: {e}"
             else:
