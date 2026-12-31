@@ -1,11 +1,19 @@
 name: betterci-check
+# Both forges run this file. A project calls it by this path on either.
 on:
   workflow_call:
     inputs:
       registry:
+        description: On GitHub, where to look for a ready-made tools image
         type: string
         required: false
         default: ""
+    secrets:
+      REGISTRY_USER:
+        description: On Forgejo, publishes the tools image when it changed
+        required: false
+      REGISTRY_TOKEN:
+        required: false
 permissions:
   contents: read
   packages: read
@@ -16,13 +24,27 @@ jobs:
       targets: ${{ steps.run.outputs.targets }}
       rows: ${{ steps.run.outputs.rows }}
     steps:
-      - id: run
-        uses: you-had-one-job/betterci@b2cf51c6fe435eff10df6933c7e60dcbae037295
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@560efb9be0b9b62c389c160042b7106cc1dd3c25
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         with:
           command: plan
-          mode: container
+          mode: ${{ github.server_url == 'https://github.com' && 'container' || 'job' }}
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@560efb9be0b9b62c389c160042b7106cc1dd3c25
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@560efb9be0b9b62c389c160042b7106cc1dd3c25
+        with:
+          retryable: ${{ runner.temp }}/verdict.json
   check:
     needs: plan
     strategy:
@@ -30,12 +52,27 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.plan.outputs.targets) }}
     runs-on: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].runner }}
+    container:
+      image: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].image }}
     steps:
-      - uses: you-had-one-job/betterci@b2cf51c6fe435eff10df6933c7e60dcbae037295
+      - name: run
+        id: run
+        uses: you-had-one-job/betterci@560efb9be0b9b62c389c160042b7106cc1dd3c25
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           command: check
           target: ${{ matrix.target }}
-          mode: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].mode }}
           registry: ${{ inputs.registry }}
+          mode: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].mode }}
+          verdict_file: ${{ runner.temp }}/verdict.json
+      - name: verify
+        if: steps.run.outcome == 'success'
+        uses: you-had-one-job/betterci@560efb9be0b9b62c389c160042b7106cc1dd3c25
+        with:
+          assert_pass: ${{ runner.temp }}/verdict.json
+      - name: retryable
+        if: failure()
+        uses: you-had-one-job/betterci@560efb9be0b9b62c389c160042b7106cc1dd3c25
+        with:
+          retryable: ${{ runner.temp }}/verdict.json
