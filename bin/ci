@@ -46,6 +46,7 @@ TRANSIENT_BUILD_RE = re.compile(
     r"manifest unknown|no route to host|unexpected EOF",
     re.IGNORECASE,
 )
+NO_TARGET = "none"
 KEEP_TOOLS = 10  # published images per project
 TOOLS_TAG_RE = re.compile(r"[0-9a-f]{16}-")
 BUILD_LIMIT_S = 1800
@@ -87,8 +88,8 @@ DEFAULT_FORGEJO_CHECK = """name: check
 on:
   workflow_dispatch:
 jobs:
-  linux:
-    uses: you-had-one-job/betterci/.forgejo/workflows/betterci-check-linux.yml@v1
+  check:
+    uses: you-had-one-job/betterci/.forgejo/workflows/betterci-check.yml@v1
     secrets: inherit
 """
 
@@ -96,8 +97,8 @@ DEFAULT_GITHUB_CHECK = """name: check
 on:
   pull_request:
 jobs:
-  linux:
-    uses: you-had-one-job/betterci/.github/workflows/betterci-check-linux.yml@v1
+  check:
+    uses: you-had-one-job/betterci/.github/workflows/betterci-check.yml@v1
 """
 
 
@@ -280,6 +281,8 @@ def load_config(src: str, target: str | None = None) -> dict:
         "capabilities": list(raw.get("capabilities") or []),
         "sandbox": str(raw.get("sandbox") or ""),
         "mounts": list(raw.get("mounts") or []),
+        "runner": str(raw.get("runner") or "ubuntu-latest"),
+        "paths": list(raw.get("paths") or []),
         "fetch": hooks.get("fetch", ""),
         "check": hooks.get("check", "ci/check" if os.path.exists(os.path.join(src, "ci/check")) else ""),
         "deploy": hooks.get("deploy", ""),
@@ -302,6 +305,8 @@ def load_config(src: str, target: str | None = None) -> dict:
             "capabilities",
             "sandbox",
             "mounts",
+            "runner",
+            "paths",
             "fetch",
             "check",
             "deploy",
@@ -310,6 +315,115 @@ def load_config(src: str, target: str | None = None) -> dict:
             if k in ov:
                 cfg[k] = ov[k]
     return cfg
+
+
+def target_names(src: str) -> list[str]:
+    """The targets that a pull request can start: each that has its own check, and the project's main one."""
+    path = os.path.join(src, "ci.toml")
+    raw: dict = {}
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+    names = [n for n, t in (raw.get("targets") or {}).items() if "check" in t]
+    if "linux" not in names and ("check" in (raw.get("hooks") or {}) or not names):
+        names.insert(0, "linux")
+    return names
+
+
+def path_regex(pattern: str) -> re.Pattern:
+    """Read a path pattern as workflow files do: * stops at a slash and ** doesn't."""
+    parts = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    return re.compile("".join(parts.get(p) or re.escape(p) for p in re.split(r"(\*\*/|\*\*|\*|\?)", pattern)))
+
+
+def covers(patterns: list[str], path: str) -> bool:
+    """Tell if the last pattern that matches the path is one without a leading !."""
+    hit = False
+    for p in patterns:
+        if path_regex(p.removeprefix("!")).fullmatch(path):
+            hit = not p.startswith("!")
+    return hit
+
+
+def forge_git_env(repo_url: str) -> dict[str, str]:
+    e = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    if token := env("GITHUB_TOKEN", ""):
+        auth = "Authorization: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        # Scope auth strictly to the forge origin so external submodules never receive GITHUB_TOKEN.
+        e.update({
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": f"http.{_origin_prefix(repo_url)}.extraHeader",
+            "GIT_CONFIG_VALUE_0": auth,
+        })
+    return e
+
+
+def changed_files(src: str, direct_ci_fetch: bool) -> list[str] | None:
+    """The files that differ from where this commit left the default branch, or None if it is on that branch.
+
+    Pull requests queued ahead of this one count too: more may run than needed, never less.
+    """
+    where, tip = os.getcwd(), "origin/HEAD"
+    if direct_ci_fetch:
+        url = forge_repo_url()
+        subprocess.run(["git", "-C", src, "fetch", "-q", "--no-tags", url, "HEAD"], env=forge_git_env(url), check=True)
+        where, tip = src, "FETCH_HEAD"
+    base = subprocess.run(["git", "-C", where, "merge-base", tip, "HEAD"], capture_output=True, text=True).stdout.strip()
+    if not base or (direct_ci_fetch and base == out("git", "-C", src, "rev-parse", "HEAD")):
+        return None
+    return [f for f in out("git", "-C", src, "diff", "--cached", "--name-only", "--no-renames", "-z", base).split("\0") if f]
+
+
+def runs_natively(cfg: dict) -> bool:
+    return cfg["runner"].startswith(("macos", "windows"))
+
+
+def plan_targets(src: str, changed: list[str] | None) -> list[str]:
+    """The targets to run for these changed files, or all of them for None."""
+    names = target_names(src)
+    tracked = out("git", "-C", src, "ls-files", "-z").split("\0")
+    picked = []
+    for name in names:
+        cfg = load_config(src, name)
+        for p in cfg["paths"]:
+            # A misspelt path would quietly turn the check off.
+            if not p.startswith("!") and not any(path_regex(p).fullmatch(f) for f in tracked):
+                raise ValueError(f"target {name}: no file matches {p!r}")
+        own = {"ci.toml", *(w.removeprefix("./") for h in ("check", "fetch") for w in parse_cmd(cfg[h]))}
+        if not runs_natively(cfg):
+            own.update(image_files(src, cfg["image"], cfg["inputs"]))
+        always = [".forgejo/workflows/**", ".github/workflows/**"]
+        if changed is None or not cfg["paths"] or any(f in own or covers(always, f) or covers(cfg["paths"], f) for f in changed):
+            picked.append(name)
+    return picked
+
+
+def cmd_plan(src: str, changed: list[str] | None, mode: str) -> tuple[str, str]:
+    """Choose the targets and give the workflow what each job needs. Return (kind, detail) if that fails."""
+    rows: dict[str, dict[str, str]] = {}
+    images: dict[tuple, str] = {}
+    for name in plan_targets(src, changed):
+        cfg = load_config(src, name)
+        row = {"runner": cfg["runner"], "image": "", "mode": mode}
+        if runs_natively(cfg):
+            row["mode"] = "native"
+        elif mode == "job":
+            key = (cfg["image"], *cfg["inputs"])
+            if key not in images:
+                images[key], kind, detail = publish_tools(src, cfg)
+                if kind:
+                    return kind, detail
+            row["image"] = images[key]
+        rows[name] = row
+    say(f"targets: {', '.join(rows) or 'none, this change touches no paths that a target covers'}")
+    if not rows:
+        # Forgejo never finishes a run whose list of jobs is empty.
+        rows[NO_TARGET] = {"runner": "ubuntu-latest", "image": "", "mode": mode}
+    result = f"targets={json.dumps(list(rows))}\nrows={json.dumps(rows)}\n"
+    if env("GITHUB_OUTPUT"):
+        with open(env("GITHUB_OUTPUT"), "a", encoding="utf-8") as f:
+            f.write(result)
+    return "", ""
 
 
 def image_files(src: str, image_rel: str, inputs: list[str]) -> list[str]:
@@ -942,22 +1056,9 @@ def prepare_src(
 ) -> tuple[bool, str]:
     src = os.path.join(box, "src")
     if direct_ci_fetch:
-        token = env("GITHUB_TOKEN", "")
         ref = f"refs/heads/lander/{pr_num}" if pr_num else env("GITHUB_SHA", "HEAD")
         repo_url = forge_repo_url()
-        git_env = {
-            **os.environ,
-            "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_SYSTEM": os.devnull,
-        }
-        if token:
-            auth = "Authorization: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
-            # Scope auth strictly to the forge origin so external submodules never receive GITHUB_TOKEN.
-            git_env.update({
-                "GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": f"http.{_origin_prefix(repo_url)}.extraHeader",
-                "GIT_CONFIG_VALUE_0": auth,
-            })
+        git_env = forge_git_env(repo_url)
 
         git_cache_root = os.path.join(root, "git")
         os.makedirs(git_cache_root, exist_ok=True)
@@ -1097,7 +1198,7 @@ def main(argv: list[str]) -> int:
             action = "release"
             release_stage = rest[1]
             target = rest[2] if len(rest) > 2 else None
-        elif rest[0] in ("deploy", "tools"):
+        elif rest[0] in ("deploy", "tools", "plan"):
             action = rest[0]
             target = rest[1] if len(rest) > 1 else None
         elif rest[0] == "check":
@@ -1107,6 +1208,10 @@ def main(argv: list[str]) -> int:
             override_cmd = rest
 
     verdict_path = opts["verdict"]
+    if action == "check" and target == NO_TARGET:
+        write_verdict(verdict_path, "pass", rc=0, kind="pass")
+        say("nothing to check: this change touches no paths that a target covers")
+        return 0
     direct_ci_fetch = bool(env("GITHUB_ACTIONS") and not os.path.exists(".git"))
     if not direct_ci_fetch:
         os.chdir(out("git", "rev-parse", "--show-toplevel"))
@@ -1156,13 +1261,22 @@ def main(argv: list[str]) -> int:
             say(f"failed: {mount_err}")
             return 1
 
-        if action == "tools":
-            image, kind, detail = publish_tools(src, cfg)
+        if action in ("tools", "plan"):
+            image = ""
+            if action == "plan":
+                try:
+                    kind, detail = cmd_plan(src, changed_files(src, direct_ci_fetch), env("CI_MODE") or "container")
+                except ValueError as e:
+                    kind, detail = "fail", f"invalid ci.toml: {e}"
+            else:
+                image, kind, detail = publish_tools(src, cfg)
             if kind:
                 write_verdict(verdict_path, kind, rc=1 if kind == "fail" else None, detail=detail, kind="build", retryable=kind == "no_result")
                 say(f"failed: {detail}" if kind == "fail" else f"no result: {detail}. This is not a failed test")
                 return 1 if kind == "fail" else 75
             write_verdict(verdict_path, "pass", rc=0, kind="pass")
+            if action == "plan":
+                return 0
             print(image)
             if env("GITHUB_OUTPUT"):
                 with open(env("GITHUB_OUTPUT"), "a", encoding="utf-8") as f:

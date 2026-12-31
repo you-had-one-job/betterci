@@ -586,5 +586,92 @@ sys.exit(0)
             )
 
 
+class TestPlan(unittest.TestCase):
+    TOML = """
+[targets.gui]
+check = "ci/check-gui"
+paths = ["crates/gui/**", "!**/*.md"]
+[targets.mac]
+check = "ci/check-mac"
+runner = "macos-15"
+paths = ["mac/*.swift"]
+[targets.nightly]
+timeout = 5
+"""
+    FILES = {
+        "ci/Containerfile": "FROM x\n", "ci/check": "", "ci/check-gui": "", "ci/check-mac": "",
+        "crates/gui/src/a.rs": "", "crates/gui/README.md": "", "mac/a.swift": "", "mac/deep/b.swift": "", "other": "",
+    }
+
+    def plan(self, d, toml, touched):
+        repo = os.path.join(d, "clone")
+        mk_repo(os.path.join(d, "up"), {**self.FILES, "ci.toml": toml})
+        subprocess.run(["git", "clone", "-q", os.path.join(d, "up"), repo], check=True)
+        for f in touched:
+            os.makedirs(os.path.dirname(os.path.join(repo, f)) or repo, exist_ok=True)
+            with open(os.path.join(repo, f), "a", encoding="utf-8") as h:
+                h.write("# changed\n")
+        output = os.path.join(d, "output")
+        r = run_ci(repo, {"CI_HOME": os.path.join(d, "home"), "GITHUB_OUTPUT": output}, "plan")
+        if r.returncode:
+            return r.returncode, r.stderr
+        with open(output, encoding="utf-8") as h:
+            got = dict(line.split("=", 1) for line in h.read().splitlines())
+        return json.loads(got["targets"]), json.loads(got["rows"])
+
+    def test_starts_only_targets_that_cover_a_changed_file(self):
+        for touched, want in (
+            (["crates/gui/src/a.rs"], ["gui"]),
+            (["crates/gui/README.md", "mac/deep/b.swift", "other"], ["none"]),
+            (["mac/a.swift"], ["mac"]),
+            (["ci/check-mac"], ["mac"]),
+            (["ci/Containerfile"], ["gui"]),
+            (["ci.toml"], ["gui", "mac"]),
+            ([".forgejo/workflows/check.yml"], ["gui", "mac"]),
+        ):
+            with self.subTest(touched), tempfile.TemporaryDirectory() as d:
+                self.assertEqual(self.plan(d, self.TOML, touched)[0], want)
+
+    def test_target_without_paths_and_the_main_check_always_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            toml = '[hooks]\ncheck = "true"\n[targets.mac]\ncheck = "true"\nrunner = "macos-15"\n'
+            names, rows = self.plan(d, toml, ["other"])
+            self.assertEqual(names, ["linux", "mac"])
+            self.assertEqual(rows["mac"], {"runner": "macos-15", "image": "", "mode": "native"})
+            self.assertEqual(rows["linux"], {"runner": "ubuntu-latest", "image": "", "mode": "container"})
+
+    def test_project_without_targets_runs_its_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.plan(d, "timeout = 5\n", ["other"])[0], ["linux"])
+
+    def test_misspelt_path_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, err = self.plan(d, self.TOML.replace("crates/gui/**", "crate/gui/**"), ["other"])
+            self.assertEqual(rc, 1)
+            self.assertIn("no file matches 'crate/gui/**'", err)
+
+    def test_everything_runs_on_the_default_branch(self):
+        ci = load_ci()
+        with tempfile.TemporaryDirectory() as d:
+            repo = os.path.join(d, "r")
+            mk_repo(repo, {**self.FILES, "ci.toml": self.TOML})
+            self.assertEqual(ci.plan_targets(repo, None), ["gui", "mac"])
+            with mock.patch.object(ci, "forge_repo_url", lambda: repo):
+                self.assertIsNone(ci.changed_files(repo, True))
+                subprocess.run(["git", "-C", repo, "branch", "-q", "pr"], check=True)
+                subprocess.run(["git", "clone", "-q", "-b", "pr", repo, repo + "2"], check=True)
+                with open(repo + "2/other", "w", encoding="utf-8") as f:
+                    f.write("x")
+                subprocess.run(["git", "-C", repo + "2", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qam", "x"], check=True)
+                self.assertEqual(ci.changed_files(repo + "2", True), ["other"])
+
+    def test_nothing_to_check_passes(self):
+        with tempfile.TemporaryDirectory() as d:
+            v = os.path.join(d, "v.json")
+            r = run_ci(d, {}, "--verdict", v, "check", "none")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(run_ci(d, {}, "--assert-pass", v).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
