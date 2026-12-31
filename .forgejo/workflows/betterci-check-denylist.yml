@@ -45,6 +45,7 @@ jobs:
           git init -q .
           git fetch -q "$repo_url" "${GITHUB_SHA}"
           git checkout -q FETCH_HEAD
+          case "$GITHUB_REF" in refs/tags/*) git fetch -q "$repo_url" "+$GITHUB_REF:$GITHUB_REF" ;; esac
           zero="0000000000000000000000000000000000000000"
           base_sha=""
           if [ -n "${EVENT_BEFORE:-}" ] && [ "$EVENT_BEFORE" != "$zero" ]; then
