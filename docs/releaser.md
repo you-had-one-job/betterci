@@ -49,6 +49,8 @@ jobs:
     secrets: inherit
 ```
 
+This workflow gets the signing key. To choose yourself when its code changes, put a release's commit in place of `v1`: everything it runs from betterci is pinned with it.
+
 On Forgejo, use `.forgejo` in place of `.github`. GitHub turns schedules off in a public project after 60 days without activity, so a project that is quiet for longer has to turn it on again, or make a release, before its list runs out.
 
 ## Commands

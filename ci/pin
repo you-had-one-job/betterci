@@ -1,0 +1,19 @@
+#!/bin/sh
+# Point the shared workflows at the last commit that changed what they run, so a project that
+# pins a workflow pins that too. Run it after that commit has landed. --check only looks.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+want=$(git log -1 --format=%H -- action.yml bin releaser)
+uses='uses: you-had-one-job/betterci@'
+files=$(grep -rl "$uses" .forgejo/workflows .github/workflows)
+if [ "${1:-}" = --check ]; then
+  if grep -n "$uses" $files | grep -v "@$want\$"; then
+    echo "these don't run the current code, $want: run ci/pin and land that first" >&2
+    exit 1
+  fi
+  exit 0
+fi
+for f in $files; do
+  sed "s|$uses.*|$uses$want|" "$f" > "$f.new"
+  mv "$f.new" "$f"
+done
