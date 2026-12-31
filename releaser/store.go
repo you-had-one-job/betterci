@@ -61,6 +61,13 @@ func newPlace(to string, getenv func(string) string) (place, error) {
 	if !ok || len(parts) != 3 || parts[1] != "generic" {
 		return nil, fmt.Errorf("%q is neither github nor https://host/api/packages/owner/generic/program", to)
 	}
+	at, err := url.Parse(host)
+	if err != nil {
+		return nil, err
+	}
+	if at.Scheme != "https" && at.Hostname() != "127.0.0.1" {
+		return nil, fmt.Errorf("%q must start with https://, or the token could be read on the way", to)
+	}
 	if getenv("RELEASER_TOKEN") == "" {
 		return nil, errors.New("RELEASER_TOKEN isn't set; it must be able to write packages")
 	}

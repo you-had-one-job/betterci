@@ -780,6 +780,7 @@ func TestPlaces(t *testing.T) {
 	}
 	for to, ok := range map[string]bool{
 		"github": true, "https://h/api/packages/me/generic/tool": true, "https://h/api/packages/me/generic/tool/": true,
+		"http://127.0.0.1:1/api/packages/me/generic/tool": true, "http://h/api/packages/me/generic/tool": false,
 		"": false, "releases": false, "https://h/api/packages/me/debian/tool": false, "https://h/api/packages/me/generic": false,
 	} {
 		if _, err := newPlace(to, env("https://api.github.com")); (err == nil) != ok {
