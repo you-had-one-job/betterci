@@ -286,6 +286,22 @@ class TestLander(unittest.TestCase):
                 repo.step()
             self.assertTrue(mrepo.prs[n]["merged"])
 
+    def test_reads_options_from_a_fetch_without_file_contents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = MockForgeServer(tmp)
+            mrepo, work, repo, _ = make_repo(srv, tmp)
+            clone_and_commit(work, mrepo.bare_dir, "main", {"ci.toml": "[lander]\nmax_spec = 2\n"}, "rules")
+            git(mrepo.bare_dir, "config", "uploadpack.allowFilter", "true")
+            # An http address makes lander leave out file contents. git reads it from the disk instead.
+            repo.url = "http://forge.invalid/app.git"
+            os.makedirs(repo.dir)
+            repo.git("init", "-q", "--bare")
+            repo.git("config", f"url.file://{mrepo.bare_dir}.insteadOf", repo.url)
+            repo._fetch_branches(["main"])
+            self.assertNotIn(" blob ", repo.git("cat-file", "--batch-all-objects", "--batch-check"))
+            repo.fetch()
+            self.assertEqual(repo.cfg.max_spec, 2)
+
     def test_finds_the_repos_it_can_write_to(self):
         with tempfile.TemporaryDirectory() as tmp:
             srv = MockForgeServer(tmp)

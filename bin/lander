@@ -1338,7 +1338,7 @@ class Scheduler:
             if self.discover and time.monotonic() - last_poll >= self.poll_s:
                 try:
                     self.discover()
-                except (Refused, OSError, ValueError) as e:
+                except (Refused, OSError, ValueError, KeyError) as e:
                     print(f"couldn't list repositories: {e}. Keeping the ones from before", flush=True)
             with self._cond:
                 now = time.monotonic()
