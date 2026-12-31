@@ -7,6 +7,7 @@ then fast-forward merged with the exact commits that passed.
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import datetime as dt
 import fnmatch
 import hashlib
@@ -132,6 +133,43 @@ class RepoConfig:
         self.delete_branch_after_merge = delete_branch_after_merge
         self.late_push_window_s = late_push_window_s
 
+    def with_options(self, options: dict) -> RepoConfig:
+        cfg = copy.copy(self)
+        for key, value in options.items():
+            setattr(cfg, key, tuple(value) if isinstance(value, list) else value)
+        if "workflow" in options:
+            cfg.workflows = (cfg.workflow,)
+        return cfg
+
+
+# What a project may set under [lander] in ci.toml.
+PROJECT_OPTIONS = {
+    "workflow": str,
+    "release_branches": list,
+    "upstream_branches": list,
+    "protected_branches": list,
+    "internal_author_emails": list,
+    "committer_name": str,
+    "committer_email": str,
+    "required_jobs": list,
+    "review_first": bool,
+    "max_spec": int,
+}
+
+
+def project_options(text: str) -> dict:
+    """Read [lander] from the text of a ci.toml. Raise ValueError for anything lander wouldn't act on."""
+    options = tomllib.loads(text).get("lander", {})
+    if not isinstance(options, dict):
+        raise ValueError("lander must be a table")
+    for key, value in options.items():
+        want = PROJECT_OPTIONS.get(key)
+        if not want:
+            raise ValueError(f"unknown option {key!r} in [lander]")
+        if type(value) is not want or (want is list and not all(isinstance(v, str) for v in value)):
+            raise ValueError(f"{key} in [lander] must be a {'list of strings' if want is list else want.__name__}")
+    return options
+
 
 def _parse_iso(ts: str | None) -> float:
     if not ts:
@@ -237,6 +275,8 @@ def _author_matches(email: str, patterns: tuple[str, ...]) -> bool:
 class Repo:
     def __init__(self, cfg: RepoConfig, client: ForgeClient, cache_dir: str, git_url: str | None = None, on_wake=None):
         self.cfg = cfg
+        self._base_cfg = cfg
+        self._options_from = ""
         self.name = cfg.name
         self.r = f"repos/{cfg.name}"
         self.client = client
@@ -294,19 +334,12 @@ class Repo:
                     if len(parts) == 2 and parts[1].startswith("refs/heads/"):
                         heads[parts[1][len("refs/heads/"):]] = parts[0]
 
+                self._load_options(heads.get(self.default_branch(), ""))
                 want = set(extra_branches or ())
                 for b in heads:
                     if self.managed_base(b) or self.is_upstream_base(b) or b.startswith(BRANCH_PREFIX):
                         want.add(b)
-                refspecs = [f"+refs/heads/{b}:refs/heads/{b}" for b in sorted(want) if b in heads]
-                if refspecs:
-                    fetch_args = ["fetch", "-q"]
-                    if self.url.startswith(("http://", "https://")):
-                        fetch_args.append("--filter=blob:none")
-                    try:
-                        self.git(*fetch_args, self.url, *refspecs)
-                    except Refused:
-                        self.git("fetch", "-q", self.url, *refspecs)
+                self._fetch_branches(b for b in want if b in heads)
                 return heads
             except Refused as e:
                 why = e
@@ -314,11 +347,47 @@ class Repo:
                 self._sig_cache.clear()
         raise why
 
+    def _fetch_branches(self, branches):
+        refspecs = [f"+refs/heads/{b}:refs/heads/{b}" for b in sorted(branches)]
+        if not refspecs:
+            return
+        fetch_args = ["fetch", "-q"]
+        if self.url.startswith(("http://", "https://")):
+            fetch_args.append("--filter=blob:none")
+        try:
+            self.git(*fetch_args, self.url, *refspecs)
+        except Refused:
+            self.git("fetch", "-q", self.url, *refspecs)
+
+    def _load_options(self, sha: str):
+        """Take the project's options from its default branch, so that a pull request can't change its own rules."""
+        if not sha or sha == self._options_from:
+            return
+        self._fetch_branches([self.default_branch()])
+        try:
+            options = self.options_at(sha)
+        except ValueError as e:
+            # Carry on without them, or the pull request that mends this couldn't land.
+            print(f"{self.name}: ignoring ci.toml: {e}", flush=True)
+            options = {}
+        self.cfg = self._base_cfg.with_options(options)
+        self._options_from = sha
+
+    def options_at(self, sha: str) -> dict:
+        if not self.git("ls-tree", sha, "ci.toml"):
+            return {}
+        return project_options(self.git("show", f"{sha}:ci.toml"))
+
     def default_branch(self) -> str:
         if not self._default_branch:
             info = self.client.api("GET", self.r)
             self._default_branch = info.get("default_branch") or "main"
         return self._default_branch
+
+    def use_default_branch(self, branch: str):
+        if branch != self._default_branch:
+            self._default_branch = branch
+            self._options_from = ""
 
     def managed_base(self, branch: str) -> bool:
         if branch == self.default_branch():
@@ -957,6 +1026,12 @@ class Repo:
                     self.say(pr, f"everything in it is already on {base_ref}", "failure")
                 continue
 
+            try:
+                self.options_at(new)
+            except ValueError as e:
+                self.say(pr, f"ci.toml: {e}", "failure")
+                continue
+
             info = self.check(new)
             state, run = info["state"], info["run"]
             if state in ("none", "cut"):
@@ -1215,8 +1290,9 @@ class Repo:
 class Scheduler:
     """Webhook-driven per-repo coalescing worker pool with fallback sweep."""
 
-    def __init__(self, repos: dict[str, Repo], poll_s: float = 60.0, workers: int = 8, webhook_secret: str = ""):
+    def __init__(self, repos: dict[str, Repo], poll_s: float = 60.0, workers: int = 8, webhook_secret: str = "", discover=None):
         self.repos = repos
+        self.discover = discover
         self.poll_s = poll_s
         self.webhook_secret = webhook_secret
         self._dirty: set[str] = set(repos)
@@ -1239,8 +1315,8 @@ class Scheduler:
 
     def _run_repo(self, name: str):
         try:
-            r = self.repos[name]
-            while r.step():
+            r = self.repos.get(name)
+            while r and r.step():
                 pass
         except (Refused, OSError, subprocess.TimeoutExpired) as e:
             print(f"{name}: {e}. Trying again", flush=True)
@@ -1252,8 +1328,13 @@ class Scheduler:
                 self._cond.notify_all()
 
     def run_forever(self):
-        last_poll = time.monotonic()
+        last_poll = time.monotonic() - self.poll_s
         while not self._stop:
+            if self.discover and time.monotonic() - last_poll >= self.poll_s:
+                try:
+                    self.discover()
+                except (Refused, OSError, ValueError) as e:
+                    print(f"couldn't list repositories: {e}. Keeping the ones from before", flush=True)
             with self._cond:
                 now = time.monotonic()
                 if now - last_poll >= self.poll_s:
@@ -1315,13 +1396,26 @@ class Scheduler:
         return Handler
 
 
-def load_configs(path: str) -> tuple[dict, list[RepoConfig]]:
+def find_repos(client: ForgeClient, repos: dict[str, Repo], make):
+    """Serve every repository that lander may write to: giving it access is all that adding one takes."""
+    found = {}
+    for r in client.pages("user/repos"):
+        if r["permissions"]["push"] and not (r.get("archived") or r.get("empty") or r.get("mirror")):
+            found[r["full_name"]] = r["default_branch"]
+    for name in sorted(set(repos) - set(found)):
+        print(f"{name}: no longer served", flush=True)
+        del repos[name]
+    for name, branch in sorted(found.items()):
+        if name not in repos:
+            print(f"{name}: serving it", flush=True)
+            repos[name] = make(name)
+        repos[name].use_default_branch(branch)
+
+
+def load_configs(path: str) -> tuple[dict, list[dict]]:
     with open(path, "rb") as f:
         raw = tomllib.load(f) if path.endswith(".toml") else json.load(f)
-    repos = []
-    for entry in raw.get("repos") or []:
-        repos.append(RepoConfig(**entry))
-    return raw, repos
+    return raw, raw.get("repos") or []
 
 
 def main(argv: list[str]) -> int:
@@ -1343,7 +1437,7 @@ def main(argv: list[str]) -> int:
         poll_s = float(os.environ.get("POLL_S", "2.0"))
         workers = 8
         wf = os.environ.get("WORKFLOW", "check.yml")
-        cfgs = [RepoConfig(n, workflow=wf) for n in argv]
+        cfgs = [{"name": n, "workflow": wf} for n in argv]
     else:
         print("usage: lander --config <config.toml|json> | lander <owner/repo>...", file=sys.stderr)
         return 2
@@ -1352,9 +1446,15 @@ def main(argv: list[str]) -> int:
     client = ForgeClient(forge_url, token)
     repos: dict[str, Repo] = {}
     sched = Scheduler(repos, poll_s=poll_s, workers=workers, webhook_secret=secret)
+
+    def make(name: str, **options) -> Repo:
+        return Repo(RepoConfig(name, **options), client, cache_dir, on_wake=sched.wake)
+
     for c in cfgs:
-        repos[c.name] = Repo(c, client, cache_dir, on_wake=sched.wake)
-        sched.wake(c.name)
+        repos[c["name"]] = make(**c)
+        sched.wake(c["name"])
+    if not cfgs:
+        sched.discover = lambda: find_repos(client, repos, make)
 
     if port > 0:
         server = http.server.ThreadingHTTPServer(("0.0.0.0", port), sched.make_webhook_handler())

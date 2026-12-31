@@ -43,6 +43,7 @@ class MockRepo:
         self.full_name = full_name
         self.bare_dir = bare_dir
         self.default_branch = default_branch
+        self.writable = True
         self.repo_id = abs(hash(full_name)) % 100000 + 1
         os.makedirs(bare_dir, exist_ok=True)
         git(bare_dir, "init", "-q", "--bare", "-b", default_branch)
@@ -216,6 +217,13 @@ class MockForgeServer:
             if is_raw or raw:
                 return data or ""
             return data
+
+        if path == "/api/v1/user/repos":
+            return send(200, [
+                {"full_name": r.full_name, "default_branch": r.default_branch, "archived": False, "empty": False,
+                 "mirror": False, "permissions": {"push": r.writable}}
+                for r in self.repos.values()
+            ])
 
         m = re.match(r"^/api/v1/repos/([^/]+/[^/]+)(/.*)?$", path)
         if not m:

@@ -239,6 +239,96 @@ class TestLander(unittest.TestCase):
                 repo.step()
             self.assertTrue(mrepo.prs[pr["number"]]["merged"])
 
+    def test_options_come_from_main_so_a_pr_cant_drop_its_own_required_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = MockForgeServer(tmp)
+            mrepo, work, repo, _ = make_repo(srv, tmp)
+            clone_and_commit(work, mrepo.bare_dir, "main", {"ci.toml": '[lander]\nrequired_jobs = ["check-denylist"]\n'}, "rules")
+            clone_and_commit(work, mrepo.bare_dir, "f", {"ci.toml": "[lander]\nrequired_jobs = []\n"}, "drop", base="main")
+            n = mrepo.create_pr("f", "main", "f")["number"]
+            mrepo.on_dispatch = lambda _r, _wf, ref, _sha: [
+                {"name": j, "status": "success", "steps": steps("run", "verify")}
+                for j in (["check", "check-denylist"] if ref == "lander/main" else ["check"])]
+            for _ in range(4):
+                repo.step()
+            self.assertFalse(mrepo.prs[n]["merged"])
+            sha = mrepo.prs[n]["head"]["sha"]
+            self.assertIn("required check check-denylist didn't run", mrepo.statuses[sha][-1]["description"])
+
+            clone_and_commit(work, mrepo.bare_dir, "main", {"ci.toml": ""}, "no rules", base="main")
+            clone_and_commit(work, mrepo.bare_dir, "g", {"g.txt": "1\n"}, "g", base="main")
+            n = mrepo.create_pr("g", "main", "g")["number"]
+            for _ in range(4):
+                repo.step()
+            self.assertTrue(mrepo.prs[n]["merged"])
+
+    def test_bad_options_are_refused_and_can_be_mended(self):
+        for bad in ("[lander]\nrequired_job = ['x']\n", "[lander]\nrequired_jobs = 'x'\n", "[lander]\nmax_spec = true\n",
+                    "lander = 1\n", "[lander\n"):
+            with self.assertRaises(ValueError, msg=bad):
+                lander.project_options(bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = MockForgeServer(tmp)
+            mrepo, work, repo, _ = make_repo(srv, tmp)
+            mrepo.on_dispatch = lambda *_: [{"name": "check", "status": "success", "steps": steps("run", "verify")}]
+            clone_and_commit(work, mrepo.bare_dir, "bad", {"ci.toml": "[lander]\nnope = 1\n"}, "bad", base="main")
+            n = mrepo.create_pr("bad", "main", "bad")["number"]
+            for _ in range(4):
+                repo.step()
+            self.assertFalse(mrepo.prs[n]["merged"])
+            said = mrepo.statuses[mrepo.prs[n]["head"]["sha"]][-1]
+            self.assertEqual((said["status"], said["description"]), ("failure", "ci.toml: unknown option 'nope' in [lander]"))
+
+            clone_and_commit(work, mrepo.bare_dir, "main", {"ci.toml": "[lander]\nnope = 1\n"}, "broken main", base="main")
+            clone_and_commit(work, mrepo.bare_dir, "mend", {"ci.toml": "[lander]\n"}, "mend", base="main")
+            n = mrepo.create_pr("mend", "main", "mend")["number"]
+            for _ in range(4):
+                repo.step()
+            self.assertTrue(mrepo.prs[n]["merged"])
+
+    def test_finds_the_repos_it_can_write_to(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = MockForgeServer(tmp)
+            a, b = srv.add_repo("org/a"), srv.add_repo("org/b")
+            b.writable = False
+            client = srv.make_client()
+            repos = {}
+
+            def make(name):
+                return lander.Repo(lander.RepoConfig(name), client, tmp, git_url=srv.repos[name].bare_dir)
+
+            lander.find_repos(client, repos, make)
+            self.assertEqual(list(repos), ["org/a"])
+            kept = repos["org/a"]
+            a.default_branch = "trunk"
+            b.writable = True
+            lander.find_repos(client, repos, make)
+            self.assertEqual(sorted(repos), ["org/a", "org/b"])
+            self.assertIs(repos["org/a"], kept)
+            self.assertEqual(kept.default_branch(), "trunk")
+            a.writable = False
+            lander.find_repos(client, repos, make)
+            self.assertEqual(list(repos), ["org/b"])
+
+    def test_keeps_serving_when_the_repo_list_fails(self):
+        class Fake:
+            stepped = 0
+
+            def step(self):
+                self.stepped += 1
+
+        def discover():
+            tries.append(1)
+            if len(tries) > 2:
+                sched._stop = True
+            raise lander.Refused("502")
+
+        tries, fake = [], Fake()
+        sched = lander.Scheduler({"org/a": fake}, poll_s=0.05, workers=1, discover=discover)
+        sched.run_forever()
+        self.assertEqual(list(sched.repos), ["org/a"])
+        self.assertGreater(fake.stepped, 0)
+
     def test_first_pr_brings_the_workflow_and_one_without_it_blocks_nobody(self):
         with tempfile.TemporaryDirectory() as tmp:
             srv = MockForgeServer(tmp)

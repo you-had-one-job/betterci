@@ -13,6 +13,9 @@ runner = "macos-15"
 paths = ["bin/ci", "tests/**", "action.yml"]
 check = "python3 -m unittest discover -s tests -p test_ci.py"
 
+[lander]
+required_jobs = ["check-denylist"]
+
 [release]
 build = "sh -c 'mkdir -p \"$CI_DIST\" && cp bin/ci bin/denylist-scan bin/lander \"$CI_DIST/\"'"
 verify = "sh -c '(cd \"$CI_DIST\" && sha256sum -c SHA256SUMS)'"
