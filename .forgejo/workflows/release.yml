@@ -4,7 +4,11 @@ on:
   push:
     tags: ["v*.*.*"]
 jobs:
+  denylist:
+    uses: ./.forgejo/workflows/betterci-check-denylist.yml
+    secrets: inherit
   move-major-tag:
+    needs: denylist
     runs-on: ubuntu-latest
     steps:
       - uses: https://code.forgejo.org/actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
