@@ -69,6 +69,7 @@ class MockRepo:
         self.on_job_rerun = None
         self.job_reruns: list[int] = []
         self.run_reruns: list[int] = []
+        self.refuse_rerun = False
         self.run_cancels: list[int] = []
         self.log_fetches: list[int] = []
         self.retargets: list[tuple[int, str]] = []
@@ -407,6 +408,8 @@ class MockForgeServer:
 
             if mp := re.fullmatch(r"/actions/runs/(\d+)/rerun", rest):
                 rid = int(mp.group(1))
+                if repo.refuse_rerun:
+                    return send(400, {"message": "workflow is invalid"})
                 repo.run_reruns.append(rid)
                 run = repo.runs[rid]
                 run["attempt"] = run.get("attempt", 1) + 1

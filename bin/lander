@@ -1051,9 +1051,10 @@ class Repo:
             if state == "fail" and pr.get("retry") and run:
                 try:
                     self.client.api("POST", f"{self.r}/actions/runs/{run['id']}/rerun")
-                    state = "busy"
                 except Refused:
-                    pass
+                    # Forgejo can't repeat a run whose plan job failed, as it never knew the jobs after it.
+                    self.start(str(pr["number"]), new, {**info, "state": "none"}, heads, dispatch_cooldown_s=0)
+                state = "busy"
 
             if state == "fail":
                 what = info["detail"] or "the check failed"

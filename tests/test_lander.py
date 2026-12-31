@@ -481,6 +481,28 @@ class TestLander(unittest.TestCase):
                 repo.step()
             self.assertFalse(pr["merged"])
 
+    def test_retry_starts_a_new_run_when_the_old_one_cant_be_repeated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = MockForgeServer(tmp)
+            mrepo, work, repo, _ = make_repo(srv, tmp)
+            clone_and_commit(work, mrepo.bare_dir, "f", {"a.txt": "1\n"}, "one", base="main")
+            pr = mrepo.create_pr("f", "main", "f")
+            how = ["failure"]
+            mrepo.refuse_rerun = True
+            mrepo.on_dispatch = lambda _r, _w, ref, _s: [{"name": "check", "status": (c := "success" if ref == "lander/main" else how[0]),
+                "steps": [{"name": n, "conclusion": c} for n in ("run", "verify", "retryable")]}]
+            repo.step()
+            repo.step()
+            self.assertEqual(mrepo.statuses[pr["head"]["sha"]][-1]["status"], "failure")
+            how[0] = "success"
+            pr["labels"] = [{"id": 1, "name": "hold"}]
+            repo.step()
+            self.assertFalse(pr["merged"])
+            pr["labels"] = []
+            for _ in range(3):
+                repo.step()
+            self.assertTrue(pr["merged"])
+
     def test_two_prs_for_one_upstream_branch_do_not_overwrite_each_other(self):
         with tempfile.TemporaryDirectory() as tmp:
             srv = MockForgeServer(tmp)
