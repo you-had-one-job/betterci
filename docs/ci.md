@@ -67,6 +67,7 @@ jobs:
 - It also runs if `ci.toml`, the workflow that starts the check, its own scripts or its tools image change. On the default branch everything runs.
 - A change is compared with where it left the default branch, so it also counts pull requests queued ahead of it.
 - A check finds that commit in `CI_BASE_SHA`, for tools that only look at what changed. It is empty on the default branch.
+- Files that a failed check wrote to `$CI_REPORTS` are attached to the run as `reports-<target>` for 7 days, up to 100 MB. On a public repository everyone can read them.
 - If nothing is affected, a job called `check (none)` passes.
 
 ## The tools image

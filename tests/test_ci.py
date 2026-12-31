@@ -2,9 +2,11 @@
 """Unit and integration tests for bin/ci."""
 from __future__ import annotations
 
+import base64
 import http.server
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -13,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from unittest import mock
 
 CI_BIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin", "ci"))
@@ -584,6 +587,62 @@ sys.exit(0)
                 ci_mod.parse_cmd('cmd.exe /c "echo hello" \'world\''),
                 ["cmd.exe", "/c", "echo hello", "world"],
             )
+
+
+class TestReports(unittest.TestCase):
+    CHECK = '#!/bin/sh\nmkdir "$CI_REPORTS/shots"; echo pixels >"$CI_REPORTS/shots/a.png"; exit %d\n'
+
+    def check(self, d, rc, extra):
+        repo = os.path.join(d, "r")
+        mk_repo(repo, {"ci/check": self.CHECK % rc})
+        return run_ci(repo, {"CI_HOME": os.path.join(d, "home"), "CI_MODE": "native", "RUNNER_TEMP": d, "GITHUB_ACTIONS": "true", **extra}, "check")
+
+    def forge(self, seen, fail=False):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.command, self.path.rsplit("/", 1)[1], self.headers.get("Authorization"), body))
+                self.send_response(500 if fail else 201)
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "signedUploadUrl": f"http://127.0.0.1:{self.server.server_port}/Upload?sig=x"}).encode())
+
+            do_PUT = do_POST
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        claims = base64.urlsafe_b64encode(b'{"scp": "Actions.Results:21:49"}').decode().rstrip("=")
+        return {"FORGEJO_ACTIONS": "true", "ACTIONS_RUNTIME_TOKEN": f"h.{claims}.s", "ACTIONS_RESULTS_URL": f"http://127.0.0.1:{srv.server_port}"}
+
+    def test_forgejo_gets_the_reports_of_a_failed_check(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as d:
+            r = self.check(d, 3, self.forge(seen))
+            self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertEqual([(m, p) for m, p, _, _ in seen], [("POST", "CreateArtifact"), ("PUT", "Upload?sig=x&comp=block"), ("POST", "FinalizeArtifact")])
+        create, upload, finish = (x[3] for x in seen)
+        self.assertEqual(json.loads(create)["name"], "reports-linux")
+        self.assertEqual(json.loads(finish)["workflow_run_backend_id"], "21")
+        self.assertEqual(json.loads(finish)["size"], str(len(upload)))
+        self.assertIsNone(seen[1][2], "the signed address needs no token")
+        with zipfile.ZipFile(io.BytesIO(upload)) as z:
+            self.assertEqual(z.read("shots/a.png"), b"pixels\n")
+
+    def test_a_refused_upload_does_not_change_the_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = self.check(d, 3, self.forge([], fail=True))
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("could not keep the reports", r.stderr)
+
+    def test_github_finds_them_in_a_folder_and_only_after_a_failure(self):
+        for rc in (0, 3):
+            with self.subTest(rc), tempfile.TemporaryDirectory() as d:
+                self.check(d, rc, {"FORGEJO_ACTIONS": ""})
+                self.assertEqual(os.path.exists(os.path.join(d, "betterci-reports", "shots", "a.png")), rc != 0)
 
 
 class TestPlan(unittest.TestCase):

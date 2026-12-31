@@ -31,6 +31,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 import xml.etree.ElementTree as ET
 
 IS_WINDOWS = os.name == "nt"
@@ -47,6 +48,8 @@ TRANSIENT_BUILD_RE = re.compile(
     re.IGNORECASE,
 )
 NO_TARGET = "none"
+REPORTS_MAX_KB = 100_000
+REPORTS_KEPT_DAYS = 7
 KEEP_TOOLS = 10  # published images per project
 TOOLS_TAG_RE = re.compile(r"[0-9a-f]{16}-")
 BUILD_LIMIT_S = 1800
@@ -991,6 +994,58 @@ def dir_size_kb(path: str) -> int:
     return total // 1024
 
 
+def upload_artifact(name: str, folder: str, archive: str) -> None:
+    """Attach a folder to this run on Forgejo. Its upload action would need Node in the tools image."""
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
+        for cur, _, files in os.walk(folder):
+            for fn in files:
+                path = os.path.join(cur, fn)
+                if os.path.isfile(path) and not os.path.islink(path):
+                    z.write(path, os.path.relpath(path, folder))
+    token = env("ACTIONS_RUNTIME_TOKEN", "")
+    claims = token.split(".")[1]
+    scope = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["scp"]
+    run, job = next(s for s in scope.split() if s.startswith("Actions.Results:")).split(":")[1:]
+    about = {"workflow_run_backend_id": run, "workflow_job_run_backend_id": job, "name": name}
+
+    def call(method: str, **more) -> dict:
+        req = urllib.request.Request(
+            f"{env('ACTIONS_RESULTS_URL', '').rstrip('/')}/twirp/github.actions.results.api.v1.ArtifactService/{method}",
+            data=json.dumps({**about, **more}).encode(),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+
+    # Forgejo counts whole days, so the extra hour keeps the last one.
+    ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + REPORTS_KEPT_DAYS * 86400 + 3600))
+    url = call("CreateArtifact", version=4, expires_at=ends)["signedUploadUrl"]
+    size = os.path.getsize(archive)
+    with open(archive, "rb") as f:
+        headers = {"Content-Length": str(size), "Content-Type": "application/octet-stream"}
+        urllib.request.urlopen(urllib.request.Request(f"{url}&comp=block", data=f, headers=headers, method="PUT"), timeout=300).close()
+    call("FinalizeArtifact", size=str(size))
+
+
+def keep_reports(box: str, target: str) -> None:
+    """Save what a failed check wrote to CI_REPORTS. This never changes the check's result."""
+    reports = os.path.join(box, "reports")
+    if not env("GITHUB_ACTIONS") or not any(files for _, _, files in os.walk(reports)):
+        return
+    if (kb := dir_size_kb(reports)) > REPORTS_MAX_KB:
+        say(f"the reports are not kept: {kb // 1000} MB is over the limit of {REPORTS_MAX_KB // 1000} MB")
+        return
+    try:
+        if env("FORGEJO_ACTIONS"):
+            upload_artifact(f"reports-{target}", reports, os.path.join(box, "reports.zip"))
+            say(f"kept the reports for {REPORTS_KEPT_DAYS} days as reports-{target}")
+        else:
+            # The workflow uploads this: GitHub gives the token for it only to actions.
+            shutil.copytree(reports, os.path.join(env("RUNNER_TEMP") or ".", "betterci-reports"), symlinks=True, dirs_exist_ok=True)
+    except Exception as e:
+        say(f"could not keep the reports: {e!r}")
+
+
 def tidy(engine: str | None, home: str, cache: str, locks: list[int], full_kb: int) -> None:
     name = env("CI_NAME", "ci")
     if dir_size_kb(cache) > full_kb:
@@ -1475,6 +1530,8 @@ def main(argv: list[str]) -> int:
             )
 
         write_junit_summary(os.path.join(box, "reports"), env("GITHUB_STEP_SUMMARY"))
+        if action == "check" and (outcome, rc) != ("done", 0):
+            keep_reports(box, target or "linux")
 
         if outcome == "timeout":
             msg = f"{' '.join(cmd)} exceeded {limit}s limit"
