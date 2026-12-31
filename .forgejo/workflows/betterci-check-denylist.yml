@@ -68,7 +68,7 @@ jobs:
           fi
       - name: run
         id: run
-        uses: you-had-one-job/betterci@711eee73ee2f9058aa36094f4a1bfa5b064ce3ab
+        uses: you-had-one-job/betterci@8b3968ccbd45968442146f5b9ed1bae3239c113c
         env:
           DENYLIST_CONFIG: ${{ secrets.DENYLIST_CONFIG || vars.HOMELAB_DENYLIST }}
           HEAD_SHA: HEAD
@@ -77,11 +77,11 @@ jobs:
           verdict_file: ${{ runner.temp }}/verdict.json
       - name: verify
         if: steps.run.outcome == 'success'
-        uses: you-had-one-job/betterci@711eee73ee2f9058aa36094f4a1bfa5b064ce3ab
+        uses: you-had-one-job/betterci@8b3968ccbd45968442146f5b9ed1bae3239c113c
         with:
           assert_pass: ${{ runner.temp }}/verdict.json
       - name: retryable
         if: failure()
-        uses: you-had-one-job/betterci@711eee73ee2f9058aa36094f4a1bfa5b064ce3ab
+        uses: you-had-one-job/betterci@8b3968ccbd45968442146f5b9ed1bae3239c113c
         with:
           retryable: ${{ runner.temp }}/verdict.json
