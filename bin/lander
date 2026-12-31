@@ -975,7 +975,13 @@ class Repo:
         base_key = "main" if base_ref == self.default_branch() else f"base-{base_ref.replace('/', '_')}"
         base_info = self.check(tip)
         if base_info["state"] in ("none", "cut"):
-            if self.start(base_key, tip, base_info, heads):
+            try:
+                why = self.start(base_key, tip, base_info, heads)
+            except Refused as e:
+                why = str(e)
+            if why:
+                # Carry on, or the pull request that mends this couldn't land.
+                print(f"{self.name}: can't check {base_ref}: {why}", flush=True)
                 base_info["state"] = "unknown"
 
         line, held = self._partition_prs(prs, heads, base_ref)

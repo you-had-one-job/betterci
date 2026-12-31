@@ -503,6 +503,23 @@ class TestLander(unittest.TestCase):
                 repo.step()
             self.assertTrue(pr["merged"])
 
+    def test_pr_lands_when_the_check_of_main_cant_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = MockForgeServer(tmp)
+            mrepo, work, repo, _ = make_repo(srv, tmp)
+            clone_and_commit(work, mrepo.bare_dir, "mend", {"a.txt": "1\n"}, "mend", base="main")
+            pr = mrepo.create_pr("mend", "main", "mend")
+
+            def dispatch(_r, _wf, ref, _sha):
+                if ref == "lander/main":
+                    raise lander.Refused("500 the workflow calls one that is gone")
+                return [{"name": "check", "status": "success", "steps": steps("run", "verify")}]
+
+            mrepo.on_dispatch = dispatch
+            for _ in range(3):
+                repo.step()
+            self.assertTrue(pr["merged"])
+
     def test_two_prs_for_one_upstream_branch_do_not_overwrite_each_other(self):
         with tempfile.TemporaryDirectory() as tmp:
             srv = MockForgeServer(tmp)
