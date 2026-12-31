@@ -48,6 +48,7 @@ runs:
       env:
         CI_MODE: ${{ inputs.mode }}
         CI_REGISTRY: ${{ inputs.registry }}
+        CI_WORKFLOW_REF: ${{ github.workflow_ref }}
         ACTION_PATH: ${{ github.action_path }}
         # For a Windows machine without Python.
         PYTHON_VERSION: 3.15.3

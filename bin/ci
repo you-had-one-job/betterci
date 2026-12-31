@@ -386,6 +386,19 @@ def changed_files(src: str, base: str) -> list[str] | None:
     return [f for f in out("git", "-C", src, "diff", "--cached", "--name-only", "--no-renames", "-z", base).split("\0") if f]
 
 
+def check_workflows(src: str) -> list[str]:
+    """The workflow that started this run, or every workflow if that isn't known or it calls others here."""
+    # OWNER/REPO/PATH@REF
+    path = "/".join(env("CI_WORKFLOW_REF", "").split("@")[0].split("/")[2:])
+    try:
+        with open(os.path.join(src, path), encoding="utf-8") as f:
+            if not re.search(r"uses:\s*[\"']?\./", f.read()):
+                return [path]
+    except OSError:
+        pass
+    return [".forgejo/workflows", ".github/workflows"]
+
+
 def runs_natively(cfg: dict) -> bool:
     return cfg["runner"].startswith(("macos", "windows"))
 
@@ -394,6 +407,7 @@ def plan_targets(src: str, changed: list[str] | None) -> list[str]:
     """The targets to run for these changed files, or all of them for None."""
     names = target_names(src)
     tracked = out("git", "-C", src, "ls-files", "-z").split("\0")
+    workflows = check_workflows(src)
     picked = []
     for name in names:
         cfg = load_config(src, name)
@@ -405,7 +419,7 @@ def plan_targets(src: str, changed: list[str] | None) -> list[str]:
             # A misspelt path would quietly turn the check off.
             if not p.startswith("!") and not any(path_regex(p).fullmatch(f) for f in tracked):
                 raise ValueError(f"target {name}: no file matches {p!r}")
-        own = ["ci.toml", ".forgejo/workflows", ".github/workflows", *(w for h in ("check", "fetch") for w in parse_cmd(cfg[h]))]
+        own = ["ci.toml", *workflows, *(w for h in ("check", "fetch") for w in parse_cmd(cfg[h]))]
         if not runs_natively(cfg):
             own += [cfg["image"], *cfg["inputs"]]
         # Folders end in a slash here, so that a file deleted from one counts too.

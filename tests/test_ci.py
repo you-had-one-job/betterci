@@ -696,6 +696,23 @@ timeout = 5
                 self.assertEqual(ci.base_commit(repo + "2", True), main)
                 self.assertEqual(ci.changed_files(repo + "2", main), ["other"])
 
+    def test_only_the_workflow_that_runs_the_check_counts(self):
+        ci = load_ci()
+        check, call = ".github/workflows/check.yml", "jobs: {a: {uses: %s}}\n"
+        with tempfile.TemporaryDirectory() as d:
+            mk_repo(d, {**self.FILES, "ci.toml": self.TOML, check: call % "x/y/.github/workflows/z.yml@v1"})
+            for ref, changed, want in (
+                (f"a/b/{check}@refs/heads/x@y", check, ["gui", "mac"]),
+                (f"a/b/{check}@refs/heads/x@y", ".github/workflows/nightly.yml", []),
+                ("", ".github/workflows/nightly.yml", ["gui", "mac"]),
+            ):
+                with self.subTest(ref=ref, changed=changed), mock.patch.dict(os.environ, {"CI_WORKFLOW_REF": ref}):
+                    self.assertEqual(ci.plan_targets(d, [changed]), want)
+            with open(os.path.join(d, check), "w", encoding="utf-8") as f:
+                f.write(call % "./.github/workflows/shared.yml")
+            with mock.patch.dict(os.environ, {"CI_WORKFLOW_REF": f"a/b/{check}@main"}):
+                self.assertEqual(ci.plan_targets(d, [".github/workflows/shared.yml"]), ["gui", "mac"])
+
     def test_the_check_can_compare_with_its_base(self):
         with tempfile.TemporaryDirectory() as d:
             up, repo = os.path.join(d, "up"), os.path.join(d, "clone")
