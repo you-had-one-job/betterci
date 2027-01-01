@@ -160,7 +160,7 @@ class MockRepo:
             run["status"] = "failure"
         elif "cancelled" in sts:
             run["status"] = "cancelled"
-        elif sts == {"success"}:
+        elif sts - {"skipped"} == {"success"}:
             run["status"] = "success"
         else:
             run["status"] = next(iter(sts), "success")

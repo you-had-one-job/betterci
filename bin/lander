@@ -213,13 +213,15 @@ def is_wrapper_job(job: dict) -> bool:
 def classify_job(job: dict, fetch_log, *, require_step_verdict: bool = True) -> tuple[str, str]:
     """Classify one job from its 3-step conclusions (run/verify/retryable).
 
-    Returns (kind, detail) where kind is 'busy' | 'pass' | 'fail' | 'cut'.
+    Returns (kind, detail) where kind is 'busy' | 'pass' | 'fail' | 'cut' | 'skip'.
     Fails closed when require_step_verdict is True and run/verify steps are missing.
     """
     st = str(job.get("status", "")).lower()
     if st in ("waiting", "running", "blocked", "queued", "in_progress"):
         return "busy", st
-    if st in ("cancelled", "skipped"):
+    if st == "skipped":
+        return "skip", st
+    if st == "cancelled":
         return "cut", st
 
     smap = _step_map(job)
@@ -610,6 +612,10 @@ class Repo:
                 "state": "busy", "run": run, "jobs": real_jobs, "detail": "",
                 "rerun_jobs": [], "waiting_missing": sorted(set(waiting_missing)),
             }
+        # A workflow may skip jobs it has no use for, but something must have run, and passed.
+        finished = run.get("status") not in ("waiting", "running", "blocked")
+        if not rerun_jobs and finished and not (run.get("status") == "success" and any(k == "pass" for k, _, _ in kinds)):
+            rerun_jobs = [(j, detail) for k, j, detail in kinds if k == "skip"]
         if rerun_jobs:
             return {
                 "state": "cut", "run": run, "jobs": real_jobs,
@@ -640,7 +646,7 @@ class Repo:
         info = self._check_workflows(sha)
         if info["state"] == "pass":
             # A PR can edit its own workflow file, so a missing job must not pass.
-            ran = {j["name"] for r in info.get("all", [info]) for j in r["jobs"]}
+            ran = {j["name"] for r in info.get("all", [info]) for j in r["jobs"] if j.get("status") != "skipped"}
             missing = [name for name in self.cfg.required_jobs if name not in ran]
             if missing:
                 info.update(state="fail", detail=f"required check {', '.join(missing)} didn't run")

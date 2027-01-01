@@ -239,6 +239,23 @@ class TestLander(unittest.TestCase):
                 repo.step()
             self.assertTrue(mrepo.prs[pr["number"]]["merged"])
 
+    def test_a_skipped_job_only_matters_if_it_is_required_or_nothing_ran(self):
+        for jobs, required, lands in (
+            ({"check": "success", "needed": "skipped"}, (), True),
+            ({"check": "success", "check-denylist": "skipped"}, ("check-denylist",), False),
+            ({"check": "skipped", "needed": "skipped"}, (), False),
+        ):
+            with self.subTest(jobs), tempfile.TemporaryDirectory() as tmp:
+                srv = MockForgeServer(tmp)
+                mrepo, work, repo, _ = make_repo(srv, tmp, required_jobs=required)
+                clone_and_commit(work, mrepo.bare_dir, "f", {"a.txt": "1\n"}, "one", base="main")
+                n = mrepo.create_pr("f", "main", "f")["number"]
+                mrepo.on_dispatch = lambda *_: [
+                    {"name": j, "status": st, "steps": steps("run", "verify") if st == "success" else []} for j, st in jobs.items()]
+                for _ in range(8):
+                    repo.step()
+                self.assertEqual(mrepo.prs[n]["merged"], lands)
+
     def test_options_come_from_main_so_a_pr_cant_drop_its_own_required_job(self):
         with tempfile.TemporaryDirectory() as tmp:
             srv = MockForgeServer(tmp)
