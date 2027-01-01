@@ -645,6 +645,119 @@ class TestReports(unittest.TestCase):
                 self.assertEqual(os.path.exists(os.path.join(d, "betterci-reports", "shots", "a.png")), rc != 0)
 
 
+class TestNeeds(unittest.TestCase):
+    def test_forgejo_carries_the_files(self):
+        ci = load_ci()
+        stored = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if self.command == "PUT":
+                    stored["zip"] = body
+                self.send_response(200)
+                self.end_headers()
+                here = f"http://127.0.0.1:{self.server.server_port}/file?"
+                self.wfile.write(stored["zip"] if self.command == "GET" else json.dumps({"signedUploadUrl": here, "signedUrl": here}).encode())
+
+            do_GET = do_PUT = do_POST = answer
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        claims = base64.urlsafe_b64encode(b'{"scp": "Actions.Results:21:49"}').decode().rstrip("=")
+        on = {"FORGEJO_ACTIONS": "true", "ACTIONS_RUNTIME_TOKEN": f"h.{claims}.s", "ACTIONS_RESULTS_URL": f"http://127.0.0.1:{srv.server_port}"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, on):
+            one = os.path.join(d, "one")
+            os.makedirs(os.path.join(one, "out"))
+            with open(os.path.join(one, "out", "prog"), "w", encoding="utf-8") as f:
+                f.write("x")
+            os.chmod(f.name, 0o755)
+            self.assertEqual(ci.give_files(one, "apk"), "")
+            two = os.path.join(d, "two")
+            os.mkdir(two)
+            ci.take_files(two, ["apk"])
+            self.assertTrue(os.access(os.path.join(two, "in", "apk", "prog"), os.X_OK))
+
+    TOML = """
+[targets.apk]
+check = "ci/check-apk"
+paths = ["app/**"]
+[targets.phone]
+check = "ci/check-phone"
+paths = ["phone/**"]
+needs = ["apk"]
+[targets.other]
+check = "true"
+paths = ["other/**"]
+"""
+    FILES = {
+        "app/a": "", "phone/a": "", "other/a": "",
+        "ci/check-apk": '#!/bin/sh\nprintf "#!/bin/sh\\necho installed\\n" >"$CI_OUT/run"; chmod +x "$CI_OUT/run"\n',
+        "ci/check-phone": '#!/bin/sh\n"$CI_IN/apk/run"\n',
+    }
+
+    def test_plan_brings_what_a_target_needs_and_what_needs_it(self):
+        ci = load_ci()
+        with tempfile.TemporaryDirectory() as d:
+            mk_repo(d, {**self.FILES, "ci.toml": self.TOML, "ci/Containerfile": ""})
+            for changed, needed, targets, after in (
+                (["app/a"], ["apk"], ["none"], ["phone"]),
+                (["phone/a"], ["apk"], ["none"], ["phone"]),
+                (["other/a"], ["none"], ["other"], ["none"]),
+            ):
+                with self.subTest(changed), mock.patch.dict(os.environ, {"GITHUB_OUTPUT": os.path.join(d, "o")}):
+                    self.assertEqual(ci.cmd_plan(d, changed, "container"), ("", ""))
+                    with open(os.path.join(d, "o"), encoding="utf-8") as f:
+                        got = {k: json.loads(v) for k, v in (line.split("=", 1) for line in f)}
+                    self.assertEqual((got["needed"], got["targets"], got["after"]), (needed, targets, after))
+                    self.assertEqual(set(got["rows"]), {*needed, *targets, *after, "none"})
+
+    def test_needs_that_cannot_work_fail(self):
+        ci = load_ci()
+        for old, new, want in (
+            ('needs = ["apk"]', 'needs = ["apkk"]', "isn't a target"),
+            ('needs = ["apk"]', 'needs = ["phone"]', "Only one step"),
+        ):
+            with self.subTest(new), tempfile.TemporaryDirectory() as d:
+                mk_repo(d, {**self.FILES, "ci.toml": self.TOML.replace(old, new)})
+                with self.assertRaisesRegex(ValueError, want):
+                    ci.plan_targets(d, None)
+
+    def run_target(self, d, files, *args, **extra):
+        repo = os.path.join(d, "r")
+        if not os.path.exists(repo):
+            mk_repo(repo, {**self.FILES, "ci.toml": self.TOML, **files})
+        return run_ci(repo, {"CI_HOME": os.path.join(d, "home"), "CI_MODE": "native", "GITHUB_ACTIONS": "", "FORGEJO_ACTIONS": "", **extra}, *args)
+
+    def test_a_laptop_runs_the_needed_target_first(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = self.run_target(d, {}, "check", "phone")
+            self.assertEqual((r.returncode, r.stdout), (0, "installed\n"), r.stderr)
+        for apk, want in (("#!/bin/sh\nexit 3\n", "exited 3"), ("#!/bin/sh\n", "wrote nothing to CI_OUT")):
+            with self.subTest(want), tempfile.TemporaryDirectory() as d:
+                r = self.run_target(d, {"ci/check-apk": apk}, "check", "phone")
+                self.assertEqual((r.returncode, r.stdout), (1, ""), r.stderr)
+                self.assertIn(want, r.stderr)
+                self.assertIn("apk, which phone needs, didn't pass", r.stderr)
+
+    def test_jobs_on_a_forge_find_the_files_in_a_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            on = {"GITHUB_ACTIONS": "true", "FORGEJO_ACTIONS": "", "RUNNER_TEMP": os.path.join(d, "t")}
+            v = os.path.join(d, "v.json")
+            r = self.run_target(d, {}, "--verdict", v, "check", "phone", **on)
+            self.assertEqual(r.returncode, 75, r.stderr)
+            self.assertEqual(run_ci(d, {}, "--retryable", v).returncode, 0)
+            self.assertEqual(self.run_target(d, {}, "check", "apk", **on).returncode, 0)
+            self.assertEqual(os.listdir(os.path.join(d, "t", "betterci-files")), ["apk.tar"])
+            r = self.run_target(d, {}, "check", "phone", **on)
+            self.assertEqual((r.returncode, r.stdout), (0, "installed\n"), r.stderr)
+
+
 class TestPlan(unittest.TestCase):
     TOML = """
 [targets.gui]
@@ -696,8 +809,8 @@ timeout = 5
             toml = '[hooks]\ncheck = "true"\n[targets.mac]\ncheck = "true"\nrunner = "macos-15"\n'
             names, rows = self.plan(d, toml, ["other"])
             self.assertEqual(names, ["linux", "mac"])
-            self.assertEqual(rows["mac"], {"runner": "macos-15", "image": "", "mode": "native"})
-            self.assertEqual(rows["linux"], {"runner": "ubuntu-latest", "image": "", "mode": "container"})
+            self.assertEqual(rows["mac"], {"runner": "macos-15", "image": "", "mode": "native", "needs": ""})
+            self.assertEqual(rows["linux"], {"runner": "ubuntu-latest", "image": "", "mode": "container", "needs": ""})
 
     def test_project_without_targets_runs_its_check(self):
         with tempfile.TemporaryDirectory() as d:

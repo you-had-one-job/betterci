@@ -67,6 +67,19 @@ jobs:
 - It also runs if `ci.toml`, the workflow that starts the check, its own scripts or its tools image change. On the default branch everything runs.
 - A change is compared with where it left the default branch, so it also counts pull requests queued ahead of it.
 - A check finds that commit in `CI_BASE_SHA`, for tools that only look at what changed. It is empty on the default branch.
+- A target can use files that another one made. Name that target in `needs`. It writes to `$CI_OUT`, and the other reads `$CI_IN/<target>`. So a slow build doesn't hold a scarce runner:
+
+  ```toml
+  [targets.apk]
+  check = "ci/build-apk"
+
+  [targets.android]
+  check = "ci/check-android"
+  capabilities = ["kvm"]
+  needs = ["apk"]
+  ```
+
+  If one starts, so does the other. A target that others need can't need one itself. The files can be 512 MB and are kept for a day. On a laptop, `ci check android` runs `apk` first.
 - Files that a failed check wrote to `$CI_REPORTS` are attached to the run as `reports-<target>` for 7 days, up to 100 MB. On a public repository everyone can read them.
 - If nothing is affected, a job called `check (none)` passes.
 

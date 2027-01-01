@@ -22,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       targets: ${{ steps.run.outputs.targets }}
+      needed: ${{ steps.run.outputs.needed }}
+      after: ${{ steps.run.outputs.after }}
       rows: ${{ steps.run.outputs.rows }}
     steps:
       - name: run
@@ -54,7 +56,14 @@ jobs:
     runs-on: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].runner }}
     container:
       image: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].image }}
-    steps:
+    steps: &steps
+      - name: take-files
+        if: github.server_url == 'https://github.com' && fromJSON(needs.plan.outputs.rows)[matrix.target].needs != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: files-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/betterci-files
       - name: run
         id: run
         uses: you-had-one-job/betterci@2f426664e6d64eea0bb1fd6c24cf435b341e78b3
@@ -76,7 +85,16 @@ jobs:
         uses: you-had-one-job/betterci@2f426664e6d64eea0bb1fd6c24cf435b341e78b3
         with:
           retryable: ${{ runner.temp }}/verdict.json
-      # On Forgejo ci uploads them itself.
+      # On Forgejo ci moves the files and the reports itself.
+      - name: give-files
+        if: github.server_url == 'https://github.com'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: files-${{ matrix.target }}
+          path: ${{ runner.temp }}/betterci-files/${{ matrix.target }}.tar
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
       - name: reports
         if: failure() && github.server_url == 'https://github.com'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -86,3 +104,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
           overwrite: true
+  # Targets that others need, and then those others.
+  needed:
+    needs: plan
+    if: needs.plan.outputs.needed != '["none"]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.needed) }}
+    runs-on: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].runner }}
+    container:
+      image: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].image }}
+    steps: *steps
+  after:
+    needs: [plan, needed]
+    if: needs.plan.outputs.after != '["none"]'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.after) }}
+    runs-on: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].runner }}
+    container:
+      image: ${{ fromJSON(needs.plan.outputs.rows)[matrix.target].image }}
+    steps: *steps

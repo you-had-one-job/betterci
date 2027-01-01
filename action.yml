@@ -34,8 +34,14 @@ outputs:
     description: The image that the tools command found or published
     value: ${{ steps.ci.outputs.image }}
   targets:
-    description: The names of the targets that the plan command chose, as a JSON list
+    description: The names of the other targets that the plan command chose, as a JSON list
     value: ${{ steps.ci.outputs.targets }}
+  needed:
+    description: The names of the chosen targets that others need, as a JSON list
+    value: ${{ steps.ci.outputs.needed }}
+  after:
+    description: The names of the chosen targets that need others, as a JSON list
+    value: ${{ steps.ci.outputs.after }}
   rows:
     description: The runner, image and mode of each of those targets, as JSON
     value: ${{ steps.ci.outputs.rows }}

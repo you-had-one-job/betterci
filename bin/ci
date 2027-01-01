@@ -25,6 +25,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import tomllib
@@ -50,6 +51,8 @@ TRANSIENT_BUILD_RE = re.compile(
 NO_TARGET = "none"
 REPORTS_MAX_KB = 100_000
 REPORTS_KEPT_DAYS = 7
+FILES_MAX_KB = 512_000
+FILES_KEPT_DAYS = 1
 KEEP_TOOLS = 10  # published images per project
 TOOLS_TAG_RE = re.compile(r"[0-9a-f]{16}-")
 BUILD_LIMIT_S = 1800
@@ -286,6 +289,7 @@ def load_config(src: str, target: str | None = None) -> dict:
         "mounts": list(raw.get("mounts") or []),
         "runner": str(raw.get("runner") or "ubuntu-latest"),
         "paths": list(raw.get("paths") or []),
+        "needs": [],
         "fetch": hooks.get("fetch", ""),
         "check": hooks.get("check", "ci/check" if os.path.exists(os.path.join(src, "ci/check")) else ""),
         "deploy": hooks.get("deploy", ""),
@@ -310,6 +314,7 @@ def load_config(src: str, target: str | None = None) -> dict:
             "mounts",
             "runner",
             "paths",
+            "needs",
             "fetch",
             "check",
             "deploy",
@@ -406,9 +411,23 @@ def runs_natively(cfg: dict) -> bool:
     return cfg["runner"].startswith(("macos", "windows"))
 
 
+def target_needs(src: str) -> dict[str, list[str]]:
+    """Each target and the targets whose files it reads."""
+    names = target_names(src)
+    needs = {n: load_config(src, n)["needs"] for n in names}
+    for name, wanted in needs.items():
+        for w in wanted:
+            if w not in names:
+                raise ValueError(f"target {name} needs {w!r}, which isn't a target with a check")
+            if needs[w]:
+                raise ValueError(f"target {name} needs {w}, which needs a target itself. Only one step is possible")
+    return needs
+
+
 def plan_targets(src: str, changed: list[str] | None) -> list[str]:
     """The targets to run for these changed files, or all of them for None."""
-    names = target_names(src)
+    needs = target_needs(src)
+    names = list(needs)
     tracked = out("git", "-C", src, "ls-files", "-z").split("\0")
     workflows = check_workflows(src)
     picked = []
@@ -429,16 +448,20 @@ def plan_targets(src: str, changed: list[str] | None) -> list[str]:
         own = tuple("" if os.path.normpath(p) == "." else os.path.normpath(p) + "/" for p in own)
         if changed is None or not cfg["paths"] or any((f + "/").startswith(own) or covers(cfg["paths"], f) for f in changed):
             picked.append(name)
-    return picked
+    # A target runs again if one that it needs changed, and each that runs brings along those it needs.
+    picked += [n for n in names if n not in picked and set(needs[n]) & set(picked)]
+    wanted = {*picked, *(w for n in picked for w in needs[n])}
+    return [n for n in names if n in wanted]
 
 
 def cmd_plan(src: str, changed: list[str] | None, mode: str) -> tuple[str, str]:
     """Choose the targets and give the workflow what each job needs. Return (kind, detail) if that fails."""
     rows: dict[str, dict[str, str]] = {}
     images: dict[tuple, str] = {}
+    needs = target_needs(src)
     for name in plan_targets(src, changed):
         cfg = load_config(src, name)
-        row = {"runner": cfg["runner"], "image": "", "mode": mode}
+        row = {"runner": cfg["runner"], "image": "", "mode": mode, "needs": " ".join(cfg["needs"])}
         if runs_natively(cfg):
             row["mode"] = "native"
         elif mode == "job":
@@ -450,10 +473,13 @@ def cmd_plan(src: str, changed: list[str] | None, mode: str) -> tuple[str, str]:
             row["image"] = images[key]
         rows[name] = row
     say(f"targets: {', '.join(rows) or 'none, this change touches no paths that a target covers'}")
-    if not rows:
-        # Forgejo never finishes a run whose list of jobs is empty.
-        rows[NO_TARGET] = {"runner": "ubuntu-latest", "image": "", "mode": mode}
-    result = f"targets={json.dumps(list(rows))}\nrows={json.dumps(rows)}\n"
+    needed = [n for n in rows if any(n in w for w in needs.values())]
+    after = [n for n in rows if needs[n]]
+    targets = [n for n in rows if n not in needed and n not in after]
+    # Forgejo never finishes a run whose list of jobs is empty, so an empty one gets a job that does nothing.
+    rows[NO_TARGET] = {"runner": "ubuntu-latest", "image": "", "mode": mode, "needs": ""}
+    lists = {"needed": needed or [NO_TARGET], "targets": targets or [NO_TARGET], "after": after or [NO_TARGET]}
+    result = "".join(f"{k}={json.dumps(v)}\n" for k, v in {**lists, "rows": rows}.items())
     if env("GITHUB_OUTPUT"):
         with open(env("GITHUB_OUTPUT"), "a", encoding="utf-8") as f:
             f.write(result)
@@ -798,6 +824,7 @@ def run_container(
         "--cpus", cfg["cpus"], "--memory", cfg["memory"],
         "-e", "HOME=/ci/home", "-e", "XDG_CACHE_HOME=/cache",
         "-e", "CI_WORK=/ci/work", "-e", "CI_REPORTS=/ci/reports",
+        "-e", "CI_OUT=/ci/out", "-e", "CI_IN=/ci/in",
         "-e", "CI_MOUNTS=/ci/mounts", "-e", f"CI_CPUS={cfg['cpus']}",
         "-v", f"{box}:/ci", "-v", f"{cache}:/cache", "-w", "/ci/src",
         *opts, *extra, image, "sh", "-c", INSIDE, "sh", *cmd,
@@ -880,6 +907,8 @@ def run_native(
         "XDG_CACHE_HOME": cache,
         "CI_WORK": os.path.join(box, "work"),
         "CI_REPORTS": os.path.join(box, "reports"),
+        "CI_OUT": os.path.join(box, "out"),
+        "CI_IN": os.path.join(box, "in"),
     })
     if cpus:
         env_run["CI_CPUS"] = cpus
@@ -994,7 +1023,21 @@ def dir_size_kb(path: str) -> int:
     return total // 1024
 
 
-def upload_artifact(name: str, folder: str, archive: str) -> None:
+def artifact_call(method: str, name: str, **more) -> dict:
+    token = env("ACTIONS_RUNTIME_TOKEN", "")
+    claims = token.split(".")[1]
+    scope = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["scp"]
+    run, job = next(s for s in scope.split() if s.startswith("Actions.Results:")).split(":")[1:]
+    req = urllib.request.Request(
+        f"{env('ACTIONS_RESULTS_URL', '').rstrip('/')}/twirp/github.actions.results.api.v1.ArtifactService/{method}",
+        data=json.dumps({"workflow_run_backend_id": run, "workflow_job_run_backend_id": job, "name": name, **more}).encode(),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def upload_artifact(name: str, folder: str, archive: str, days: int) -> None:
     """Attach a folder to this run on Forgejo. Its upload action would need Node in the tools image."""
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, strict_timestamps=False) as z:
         for cur, _, files in os.walk(folder):
@@ -1002,29 +1045,54 @@ def upload_artifact(name: str, folder: str, archive: str) -> None:
                 path = os.path.join(cur, fn)
                 if os.path.isfile(path) and not os.path.islink(path):
                     z.write(path, os.path.relpath(path, folder))
-    token = env("ACTIONS_RUNTIME_TOKEN", "")
-    claims = token.split(".")[1]
-    scope = json.loads(base64.urlsafe_b64decode(claims + "=" * (-len(claims) % 4)))["scp"]
-    run, job = next(s for s in scope.split() if s.startswith("Actions.Results:")).split(":")[1:]
-    about = {"workflow_run_backend_id": run, "workflow_job_run_backend_id": job, "name": name}
-
-    def call(method: str, **more) -> dict:
-        req = urllib.request.Request(
-            f"{env('ACTIONS_RESULTS_URL', '').rstrip('/')}/twirp/github.actions.results.api.v1.ArtifactService/{method}",
-            data=json.dumps({**about, **more}).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
-
     # Forgejo counts whole days, so the extra hour keeps the last one.
-    ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + REPORTS_KEPT_DAYS * 86400 + 3600))
-    url = call("CreateArtifact", version=4, expires_at=ends)["signedUploadUrl"]
+    ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + days * 86400 + 3600))
+    url = artifact_call("CreateArtifact", name, version=4, expires_at=ends)["signedUploadUrl"]
     size = os.path.getsize(archive)
     with open(archive, "rb") as f:
         headers = {"Content-Length": str(size), "Content-Type": "application/octet-stream"}
         urllib.request.urlopen(urllib.request.Request(f"{url}&comp=block", data=f, headers=headers, method="PUT"), timeout=300).close()
-    call("FinalizeArtifact", size=str(size))
+    artifact_call("FinalizeArtifact", name, size=str(size))
+
+
+def files_dir(box: str) -> str:
+    """Where <target>.tar is on its way from one target to another. On GitHub the workflow moves it."""
+    here = box if env("FORGEJO_ACTIONS") else env("RUNNER_TEMP") or box
+    return env("CI_FILES_DIR") or os.path.join(here, "betterci-files")
+
+
+def give_files(box: str, target: str) -> str:
+    """Hand over what a check wrote to CI_OUT. Return what is wrong with the files."""
+    made = os.path.join(box, "out")
+    if not os.listdir(made):
+        return f"{target} wrote nothing to CI_OUT, but another target needs it"
+    if (kb := dir_size_kb(made)) > FILES_MAX_KB:
+        return f"{target} wrote {kb // 1000} MB to CI_OUT, over the limit of {FILES_MAX_KB // 1000} MB"
+    folder = files_dir(box)
+    os.makedirs(folder, exist_ok=True)
+    # Unlike a zip file, a tar file keeps programs runnable.
+    with tarfile.open(os.path.join(folder, f"{target}.tar"), "w") as t:
+        t.add(made, ".")
+    if env("FORGEJO_ACTIONS"):
+        upload_artifact(f"files-{target}", folder, os.path.join(box, "files.zip"), FILES_KEPT_DAYS)
+    return ""
+
+
+def take_files(box: str, needs: list[str]) -> None:
+    """Put the files of each needed target in CI_IN/<target>."""
+    folder = files_dir(box)
+    # Python 3.11 before 3.11.4 has no filters.
+    safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+    for name in needs:
+        if env("FORGEJO_ACTIONS"):
+            archive = os.path.join(box, "files.zip")
+            url = artifact_call("GetSignedArtifactURL", f"files-{name}")["signedUrl"]
+            with urllib.request.urlopen(url, timeout=300) as r, open(archive, "wb") as f:
+                shutil.copyfileobj(r, f)
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(folder)
+        with tarfile.open(os.path.join(folder, f"{name}.tar")) as t:
+            t.extractall(os.path.join(box, "in", name), **safe)
 
 
 def keep_reports(box: str, target: str) -> None:
@@ -1037,7 +1105,7 @@ def keep_reports(box: str, target: str) -> None:
         return
     try:
         if env("FORGEJO_ACTIONS"):
-            upload_artifact(f"reports-{target}", reports, os.path.join(box, "reports.zip"))
+            upload_artifact(f"reports-{target}", reports, os.path.join(box, "reports.zip"), REPORTS_KEPT_DAYS)
             say(f"kept the reports for {REPORTS_KEPT_DAYS} days as reports-{target}")
         else:
             # The workflow uploads this: GitHub gives the token for it only to actions.
@@ -1326,7 +1394,7 @@ def main(argv: list[str]) -> int:
     locks = [lock(box), lock(cache, shared=True)]
     unlock(choosing)
 
-    for sub in ("home", "work", "reports"):
+    for sub in ("home", "work", "reports", "out", "in"):
         os.mkdir(os.path.join(box, sub))
 
     engine: str | None = None
@@ -1448,6 +1516,26 @@ def main(argv: list[str]) -> int:
                 say(f"no result: {msg}. This is not a failed test")
                 return 75
 
+        needs = cfg["needs"] if action in ("check", "pr") and override_cmd is None else []
+        if needs and not env("GITHUB_ACTIONS"):
+            os.environ["CI_FILES_DIR"] = os.path.join(box, "files")
+            for name in needs:
+                # As the workflow does, but one after the other.
+                first = ["pr", pr_num, name] if pr_num else ["check", name]
+                if rc := subprocess.run([sys.executable, os.path.abspath(__file__), *first]).returncode:
+                    msg = f"{name}, which {target} needs, didn't pass"
+                    write_verdict(verdict_path, "no_result" if rc == 75 else "fail", rc=rc, detail=msg, kind="needs", retryable=rc == 75)
+                    say(msg)
+                    return rc
+            start = time.time()
+        try:
+            take_files(box, needs)
+        except Exception as e:
+            msg = f"could not get the files of {' and '.join(needs)}: {e!r}"
+            write_verdict(verdict_path, "no_result", detail=msg, kind="fetch", retryable=True)
+            say(f"no result: {msg}. This is not a failed test")
+            return 75
+
         limit = cfg["timeout"]
         left = lambda: limit - (time.time() - start)
         attempt = int(env("CI_ATTEMPT") or env("GITHUB_RUN_ATTEMPT") or "1")
@@ -1549,6 +1637,19 @@ def main(argv: list[str]) -> int:
             say(f"no result: {msg}. This is not a failed test")
             return 75
         if rc == 0:
+            me = target or "linux"
+            if action in ("check", "pr") and override_cmd is None and any(me in w for w in target_needs(src).values()):
+                try:
+                    wrong = give_files(box, me)
+                except Exception as e:
+                    msg = f"could not save the files of {me}: {e!r}"
+                    write_verdict(verdict_path, "no_result", detail=msg, kind="fetch", retryable=True)
+                    say(f"no result: {msg}. This is not a failed test")
+                    return 75
+                if wrong:
+                    write_verdict(verdict_path, "fail", rc=1, detail=wrong, kind="config", retryable=False)
+                    say(f"failed: {wrong}")
+                    return 1
             write_verdict(verdict_path, "pass", rc=0, detail="", kind="pass", retryable=False)
             say("passed")
             return 0
