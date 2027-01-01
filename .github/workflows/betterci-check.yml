@@ -49,6 +49,7 @@ jobs:
           retryable: ${{ runner.temp }}/verdict.json
   check:
     needs: plan
+    if: needs.plan.outputs.targets != '["none"]'
     strategy:
       fail-fast: false
       matrix:

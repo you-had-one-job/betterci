@@ -476,7 +476,7 @@ def cmd_plan(src: str, changed: list[str] | None, mode: str) -> tuple[str, str]:
     needed = [n for n in rows if any(n in w for w in needs.values())]
     after = [n for n in rows if needs[n]]
     targets = [n for n in rows if n not in needed and n not in after]
-    # Forgejo never finishes a run whose list of jobs is empty, so an empty one gets a job that does nothing.
+    # Forgejo never finishes a run whose list of jobs is empty, so an empty one gets a job that the workflow skips.
     rows[NO_TARGET] = {"runner": "ubuntu-latest", "image": "", "mode": mode, "needs": ""}
     lists = {"needed": needed or [NO_TARGET], "targets": targets or [NO_TARGET], "after": after or [NO_TARGET]}
     result = "".join(f"{k}={json.dumps(v)}\n" for k, v in {**lists, "rows": rows}.items())
@@ -1366,10 +1366,6 @@ def main(argv: list[str]) -> int:
             override_cmd = rest
 
     verdict_path = opts["verdict"]
-    if action == "check" and target == NO_TARGET:
-        write_verdict(verdict_path, "pass", rc=0, kind="pass")
-        say("nothing to check: this change touches no paths that a target covers")
-        return 0
     direct_ci_fetch = bool(env("GITHUB_ACTIONS") and not os.path.exists(".git"))
     if not direct_ci_fetch:
         os.chdir(out("git", "rev-parse", "--show-toplevel"))

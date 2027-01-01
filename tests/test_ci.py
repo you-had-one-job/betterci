@@ -908,13 +908,6 @@ timeout = 5
                     r = run_ci(repo, {"CI_HOME": os.path.join(d, "home"), "CI_MODE": "native", "CI_BASE_SHA": "wrong"}, *args)
                     self.assertEqual((r.returncode, r.stdout), (0, want), r.stderr)
 
-    def test_nothing_to_check_passes(self):
-        with tempfile.TemporaryDirectory() as d:
-            v = os.path.join(d, "v.json")
-            r = run_ci(d, {}, "--verdict", v, "check", "none")
-            self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertEqual(run_ci(d, {}, "--assert-pass", v).returncode, 0)
-
 
 if __name__ == "__main__":
     unittest.main()
