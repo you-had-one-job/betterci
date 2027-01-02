@@ -64,9 +64,9 @@ jobs:
 
 - Each target with its own `check` is a job. The check in `[hooks]` is one too, called `linux`. Without either, `ci/check` is.
 - A target with `paths` runs if the change touches one of them. `*` stops at a slash, `**` doesn't, and `!` leaves files out. A path that matches no file is an error.
-- It also runs if `ci.toml`, the workflow that starts the check, its own scripts or its tools image change. On the default branch everything runs.
+- It also runs if `ci.toml`, the workflow that starts the check, its own scripts or its tools image change. On the default branch everything runs, and so it does on any branch where you start the workflow by hand.
 - A change is compared with where it left the default branch, so it also counts pull requests queued ahead of it.
-- A check finds that commit in `CI_BASE_SHA`, for tools that only look at what changed. It is empty on the default branch.
+- A check finds that commit in `CI_BASE_SHA`, for tools that only look at what changed. It is empty when everything runs.
 - A target can use files that another one made. Name that target in `needs`. It writes to `$CI_OUT`, and the other reads `$CI_IN/<target>`. So a slow build doesn't hold a scarce runner:
 
   ```toml

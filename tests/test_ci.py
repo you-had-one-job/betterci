@@ -850,13 +850,14 @@ timeout = 5
             self.assertEqual(r.returncode, 75, r.stderr)
             self.assertEqual(run_ci(d, {}, "--retryable", v).returncode, 0)
 
-    def test_everything_runs_on_the_default_branch(self):
+    def test_everything_runs_on_the_default_branch_or_by_hand(self):
         ci = load_ci()
         with tempfile.TemporaryDirectory() as d:
             repo = os.path.join(d, "r")
             mk_repo(repo, {**self.FILES, "ci.toml": self.TOML})
             self.assertEqual(ci.plan_targets(repo, None), ["gui", "mac"])
-            with mock.patch.object(ci, "forge_repo_url", lambda: repo):
+            by_lander = {"CI_STARTED_WORKFLOW": "check.yml", "GITHUB_REF_NAME": "lander/7"}
+            with mock.patch.object(ci, "forge_repo_url", lambda: repo), mock.patch.dict(os.environ, by_lander):
                 self.assertEqual(ci.base_commit(repo, True), "")
                 self.assertIsNone(ci.changed_files(repo, ""))
                 main = ci.out("git", "-C", repo, "rev-parse", "HEAD")
@@ -867,6 +868,8 @@ timeout = 5
                 subprocess.run(["git", "-C", repo + "2", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "commit", "-qam", "x"], check=True)
                 self.assertEqual(ci.base_commit(repo + "2", True), main)
                 self.assertEqual(ci.changed_files(repo + "2", main), ["other"])
+                with mock.patch.dict(os.environ, {"GITHUB_REF_NAME": "pr"}):
+                    self.assertEqual(ci.base_commit(repo + "2", True), "", "a run started by hand checks everything")
 
     def test_only_the_workflow_that_runs_the_check_counts(self):
         ci = load_ci()

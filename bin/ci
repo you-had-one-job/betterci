@@ -372,6 +372,9 @@ def base_commit(src: str, direct_ci_fetch: bool) -> str:
     Only GitHub names the target. Elsewhere it is the default branch.
     """
     if direct_ci_fetch:
+        # Started by hand, this checks the whole branch. lander's runs start the same way, on branches of its own.
+        if env("CI_STARTED_WORKFLOW") and not env("GITHUB_REF_NAME", "").startswith("lander/"):
+            return ""
         url = forge_repo_url()
         onto = env("GITHUB_BASE_REF") or "HEAD"
         subprocess.run(["git", "-C", src, "fetch", "-q", "--no-tags", url, onto], env=forge_git_env(url), check=True)
