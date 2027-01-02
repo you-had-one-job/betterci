@@ -616,7 +616,7 @@ class TestReports(unittest.TestCase):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         claims = base64.urlsafe_b64encode(b'{"scp": "Actions.Results:21:49"}').decode().rstrip("=")
-        return {"FORGEJO_ACTIONS": "true", "ACTIONS_RUNTIME_TOKEN": f"h.{claims}.s", "ACTIONS_RESULTS_URL": f"http://127.0.0.1:{srv.server_port}"}
+        return {"GITHUB_SERVER_URL": "https://forge.example", "ACTIONS_RUNTIME_TOKEN": f"h.{claims}.s", "ACTIONS_RESULTS_URL": f"http://127.0.0.1:{srv.server_port}"}
 
     def test_forgejo_gets_the_reports_of_a_failed_check(self):
         seen = []
@@ -641,7 +641,7 @@ class TestReports(unittest.TestCase):
     def test_github_finds_them_in_a_folder_and_only_after_a_failure(self):
         for rc in (0, 3):
             with self.subTest(rc), tempfile.TemporaryDirectory() as d:
-                self.check(d, rc, {"FORGEJO_ACTIONS": ""})
+                self.check(d, rc, {"GITHUB_SERVER_URL": "https://github.com"})
                 self.assertEqual(os.path.exists(os.path.join(d, "betterci-reports", "shots", "a.png")), rc != 0)
 
 
@@ -670,7 +670,7 @@ class TestNeeds(unittest.TestCase):
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         claims = base64.urlsafe_b64encode(b'{"scp": "Actions.Results:21:49"}').decode().rstrip("=")
-        on = {"FORGEJO_ACTIONS": "true", "ACTIONS_RUNTIME_TOKEN": f"h.{claims}.s", "ACTIONS_RESULTS_URL": f"http://127.0.0.1:{srv.server_port}"}
+        on = {"GITHUB_ACTIONS": "true", "GITHUB_SERVER_URL": "https://forge.example", "ACTIONS_RUNTIME_TOKEN": f"h.{claims}.s", "ACTIONS_RESULTS_URL": f"http://127.0.0.1:{srv.server_port}"}
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, on):
             one = os.path.join(d, "one")
             os.makedirs(os.path.join(one, "out"))
@@ -732,7 +732,7 @@ paths = ["other/**"]
         repo = os.path.join(d, "r")
         if not os.path.exists(repo):
             mk_repo(repo, {**self.FILES, "ci.toml": self.TOML, **files})
-        return run_ci(repo, {"CI_HOME": os.path.join(d, "home"), "CI_MODE": "native", "GITHUB_ACTIONS": "", "FORGEJO_ACTIONS": "", **extra}, *args)
+        return run_ci(repo, {"CI_HOME": os.path.join(d, "home"), "CI_MODE": "native", "GITHUB_ACTIONS": "", **extra}, *args)
 
     def test_a_laptop_runs_the_needed_target_first(self):
         with tempfile.TemporaryDirectory() as d:
@@ -747,7 +747,7 @@ paths = ["other/**"]
 
     def test_jobs_on_a_forge_find_the_files_in_a_folder(self):
         with tempfile.TemporaryDirectory() as d:
-            on = {"GITHUB_ACTIONS": "true", "FORGEJO_ACTIONS": "", "RUNNER_TEMP": os.path.join(d, "t")}
+            on = {"GITHUB_ACTIONS": "true", "GITHUB_SERVER_URL": "https://github.com", "RUNNER_TEMP": os.path.join(d, "t")}
             v = os.path.join(d, "v.json")
             r = self.run_target(d, {}, "--verdict", v, "check", "phone", **on)
             self.assertEqual(r.returncode, 75, r.stderr)

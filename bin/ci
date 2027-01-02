@@ -1023,6 +1023,11 @@ def dir_size_kb(path: str) -> int:
     return total // 1024
 
 
+def on_forgejo() -> bool:
+    """Whether this is a Forgejo job. The shared workflow asks the same way, and older runners set no FORGEJO_ACTIONS."""
+    return bool(env("GITHUB_ACTIONS")) and env("GITHUB_SERVER_URL") != "https://github.com"
+
+
 def artifact_call(method: str, name: str, **more) -> dict:
     token = env("ACTIONS_RUNTIME_TOKEN", "")
     claims = token.split(".")[1]
@@ -1057,7 +1062,7 @@ def upload_artifact(name: str, folder: str, archive: str, days: int) -> None:
 
 def files_dir(box: str) -> str:
     """Where <target>.tar is on its way from one target to another. On GitHub the workflow moves it."""
-    here = box if env("FORGEJO_ACTIONS") else env("RUNNER_TEMP") or box
+    here = box if on_forgejo() else env("RUNNER_TEMP") or box
     return env("CI_FILES_DIR") or os.path.join(here, "betterci-files")
 
 
@@ -1073,7 +1078,7 @@ def give_files(box: str, target: str) -> str:
     # Unlike a zip file, a tar file keeps programs runnable.
     with tarfile.open(os.path.join(folder, f"{target}.tar"), "w") as t:
         t.add(made, ".")
-    if env("FORGEJO_ACTIONS"):
+    if on_forgejo():
         upload_artifact(f"files-{target}", folder, os.path.join(box, "files.zip"), FILES_KEPT_DAYS)
     return ""
 
@@ -1084,7 +1089,7 @@ def take_files(box: str, needs: list[str]) -> None:
     # Python 3.11 before 3.11.4 has no filters.
     safe = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
     for name in needs:
-        if env("FORGEJO_ACTIONS"):
+        if on_forgejo():
             archive = os.path.join(box, "files.zip")
             url = artifact_call("GetSignedArtifactURL", f"files-{name}")["signedUrl"]
             with urllib.request.urlopen(url, timeout=300) as r, open(archive, "wb") as f:
@@ -1104,7 +1109,7 @@ def keep_reports(box: str, target: str) -> None:
         say(f"the reports are not kept: {kb // 1000} MB is over the limit of {REPORTS_MAX_KB // 1000} MB")
         return
     try:
-        if env("FORGEJO_ACTIONS"):
+        if on_forgejo():
             upload_artifact(f"reports-{target}", reports, os.path.join(box, "reports.zip"), REPORTS_KEPT_DAYS)
             say(f"kept the reports for {REPORTS_KEPT_DAYS} days as reports-{target}")
         else:
